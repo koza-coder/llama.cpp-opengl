@@ -3897,6 +3897,10 @@ static bool ggml_backend_opengl_device_supports_op(ggml_backend_dev_t dev, const
             return raw_ok(op->type) && src0->type == op->type;
         case GGML_OP_GATED_DELTA_NET:
             {
+                // upstream GDN replay (op param 1 = n_pend, src[6..8] + n_rep, speculative decoding): not implemented
+                if (ggml_get_op_params_i32(op, 1) != 0) {
+                    return false;
+                }
                 // f32 everywhere, rows of S_v (<= 512, one workgroup) elements, q/k head size equal to S_v
                 const ggml_tensor * v = op->src[2];
                 bool ok = op->type == GGML_TYPE_F32 && v->ne[0] <= 512 &&
@@ -4216,6 +4220,10 @@ static bool ggml_backend_opengl_device_supports_op(ggml_backend_dev_t dev, const
                 if (op->src[5] != nullptr) {
                     return false;
                 }
+                // indexed bias (ggml_flash_attn_ext_add_indexed_bias: src[6] table, src[7] indices) is not implemented
+                if (ggml_flash_attn_ext_has_indexed_bias(op)) {
+                    return false;
+                }
                 // f32/f16/bf16 and q8_0/q4_0/q4_1/q5_0/q5_1/iq4_nl KV, f16 mask, head sizes up to 576 and multiples of 4
                 // (32 for the block types); contiguous
                 // rows and a contiguous dst
@@ -4280,6 +4288,11 @@ static bool ggml_backend_opengl_device_supports_op(ggml_backend_dev_t dev, const
                     return false;
             }
         case GGML_OP_MUL_MAT:
+            // weight / activation scales (ggml_mul_mat_ext, upstream a38695013: src[2] / src[3]; NVFP4 and F8_E4M3 always
+            // have one) are not implemented
+            if (op->src[2] != nullptr || op->src[3] != nullptr) {
+                return false;
+            }
             // contiguous rows. Float weights (f32 / f16 / bf16): any k, f32 or f16 columns. Q4_0 / Q4_1 / Q5_0 / Q5_1 /
             // Q8_0 / Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / IQ* / MXFP4 / NVFP4 / TQ2_0 / Q1_0 / Q2_0 weights: whole blocks, f32 columns
             if (src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q4_1 || src0->type == GGML_TYPE_Q5_0 ||
@@ -4299,6 +4312,10 @@ static bool ggml_backend_opengl_device_supports_op(ggml_backend_dev_t dev, const
                    (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16) && op->type == GGML_TYPE_F32 &&
                    src0->nb[0] == ggml_type_size(src0->type) && src1->nb[0] == ggml_type_size(src1->type);
         case GGML_OP_MUL_MAT_ID:
+            // weight / activation scales (ggml_mul_mat_id_ext: src[3] / src[4]) are not implemented
+            if (op->src[3] != nullptr || op->src[4] != nullptr) {
+                return false;
+            }
             // same weight types as MUL_MAT, f32 columns, i32 ids
             if (op->src[2]->type != GGML_TYPE_I32 || src1->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
                 src0->nb[0] != ggml_type_size(src0->type) || src1->nb[0] != 4 || op->nb[0] != 4) {
