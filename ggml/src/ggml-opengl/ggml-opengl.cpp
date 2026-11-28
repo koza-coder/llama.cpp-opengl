@@ -2641,6 +2641,7 @@ static void ggml_opengl_flash_attn_ext(gl_device_ctx & dev, ggml_tensor * dst) {
     ggml_tensor * v     = dst->src[2];
     ggml_tensor * mask  = dst->src[3];
     ggml_tensor * sinks = dst->src[4];
+    ggml_tensor * rows  = dst->src[5];   // ggml_flash_attn_ext_rows: K/V row list per q slice
 
     float       scale         = ggml_get_op_params_f32(dst, 0);
     const float max_bias      = ggml_get_op_params_f32(dst, 1);
@@ -2661,6 +2662,9 @@ static void ggml_opengl_flash_attn_ext(gl_device_ctx & dev, ggml_tensor * dst) {
     }
     if (logit_softcap != 0.0f) {
         defines.push_back("SOFTCAP");
+    }
+    if (rows) {
+        defines.push_back("KV_ROWS");
     }
     // pass 1 runs a workgroup per row and block of WG_SIZE KV entries: a thread per row with DV/4 vec4
     // accumulators each was wrong at head size >= 128 on the AMD GL compiler (exp27) or crashed it (exp28-exp30)
@@ -2686,6 +2690,7 @@ static void ggml_opengl_flash_attn_ext(gl_device_ctx & dev, ggml_tensor * dst) {
     const gl_binding bm = ggml_opengl_bind_tensor(dev, mask ? mask : q);
     const gl_binding bs = ggml_opengl_bind_tensor(dev, sinks ? sinks : q);
     const gl_binding bd = ggml_opengl_bind_tensor(dev, dst);
+    const gl_binding br = rows ? ggml_opengl_bind_tensor(dev, rows) : gl_binding{};
     const size_t     tk = ggml_type_size(k->type);
     const size_t     tv = ggml_type_size(v->type);
 
@@ -2693,7 +2698,7 @@ static void ggml_opengl_flash_attn_ext(gl_device_ctx & dev, ggml_tensor * dst) {
     const float    n_head_log2 = (float) (1u << (uint32_t) floor(log2((double) n_head)));
     const float    m0          = powf(2.0f, -(max_bias) / n_head_log2);
     const float    m1          = powf(2.0f, -(max_bias / 2.0f) / n_head_log2);
-    const uint32_t n_kv        = (uint32_t) k->ne[1];
+    const uint32_t n_kv        = (uint32_t) (rows ? rows->ne[0] : k->ne[1]);   // mask columns
     const uint32_t n_blocks    = CEIL_DIV(n_kv, blk);
 
     std::vector<uint32_t> params = {
@@ -2708,6 +2713,7 @@ static void ggml_opengl_flash_attn_ext(gl_device_ctx & dev, ggml_tensor * dst) {
         (uint32_t) (q->ne[2] / v->ne[2]), (uint32_t) (q->ne[3] / v->ne[3]),
         ggml_opengl_u32_from_f32(scale), ggml_opengl_u32_from_f32(max_bias), ggml_opengl_u32_from_f32(logit_softcap),
         ggml_opengl_u32_from_f32(n_head_log2), ggml_opengl_u32_from_f32(m0), ggml_opengl_u32_from_f32(m1),
+        rows ? br.elem_offset : 0u, rows ? (uint32_t) (rows->nb[1] / sizeof(int32_t)) : 0u,
         blk, n_blocks, 0, 0,   // blk_size, n_blocks, row0, n_rows
     };
     const size_t row0_idx = params.size() - 2;
@@ -2738,17 +2744,19 @@ static void ggml_opengl_flash_attn_ext(gl_device_ctx & dev, ggml_tensor * dst) {
         dev.fa_tmp_size = size;
     }
     const gl_binding bt = { dev.fa_tmp, 0, dev.fa_tmp_size, 0 };
+    std::vector<gl_binding> binds = { bq, bk, bv, bm, bs, bd, bt };
+    if (rows) {
+        binds.push_back(br);
+    }
 
     for (uint64_t row0 = 0, n = 0; row0 < n_rows; row0 += n) {
         n = std::min(n_rows - row0, tmp_rows);
         params[row0_idx]     = (uint32_t) row0;
         params[row0_idx + 1] = (uint32_t) n;
         if (use_mq4) {
-            ggml_opengl_dispatch(dev, *pipeline_mq4, params, { bq, bk, bv, bm, bs, bd, bt },
-                                 (uint32_t) (n / 4) * n_blocks);
+            ggml_opengl_dispatch(dev, *pipeline_mq4, params, binds, (uint32_t) (n / 4) * n_blocks);
         } else {
-            ggml_opengl_dispatch(dev, pipeline, params, { bq, bk, bv, bm, bs, bd, bt },
-                                 (uint32_t) n * n_blocks);
+            ggml_opengl_dispatch(dev, pipeline, params, binds, (uint32_t) n * n_blocks);
         }
         ggml_opengl_dispatch(dev, combine, params, { bq, bk, bv, bm, bs, bd, bt }, CEIL_DIV((uint32_t) n, (uint32_t) GGML_GL_WG_SIZE));
     }
@@ -4217,8 +4225,8 @@ static bool ggml_backend_opengl_device_supports_op(ggml_backend_dev_t dev, const
                    (!op->src[2] || op->src[2]->type == GGML_TYPE_F32);
         case GGML_OP_FLASH_ATTN_EXT:
             {
-                // K/V row lists (ggml_flash_attn_ext_rows) are not supported
-                if (op->src[5] != nullptr) {
+                // K/V row lists (ggml_flash_attn_ext_rows): contiguous I32 [n_cols, n_slices]
+                if (op->src[5] != nullptr && (op->src[5]->type != GGML_TYPE_I32 || !ggml_is_contiguous(op->src[5]))) {
                     return false;
                 }
                 // indexed bias (ggml_flash_attn_ext_add_indexed_bias: src[6] table, src[7] indices) is not implemented

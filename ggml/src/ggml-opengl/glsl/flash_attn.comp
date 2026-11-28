@@ -21,6 +21,10 @@ layout(std430, binding = 3) buffer Mb { uint mask[]; };
 layout(std430, binding = 4) buffer Sb { uint sinks[]; };
 layout(std430, binding = 5) buffer Db { uint dst[]; };
 layout(std430, binding = 6) buffer Tb { uint tmp[]; };
+#if defined(KV_ROWS)
+// ggml_flash_attn_ext_rows: mask column j of q slice i3 reads K/V row kv_rows[i3][j]; negative = padding (masked), row 0 is read
+layout(std430, binding = 7) buffer Rb { int kv_rows[]; };
+#endif
 
 layout(std140, binding = 0) uniform Params {
     uint offset_q;
@@ -47,7 +51,7 @@ layout(std140, binding = 0) uniform Params {
     uint mask_ne3;
     uint n_q;       // query rows (q->ne[1])
     uint n_head;    // q->ne[2]
-    uint n_kv;      // k->ne[1]
+    uint n_kv;      // k->ne[1]; KV_ROWS: mask columns (kv_rows->ne[0])
     uint rk2;       // q heads per k head
     uint rk3;
     uint rv2;
@@ -60,6 +64,9 @@ layout(std140, binding = 0) uniform Params {
     float m0;
     float m1;
 
+    uint offset_rows;   // KV_ROWS: kv_rows element offset and slice stride
+    uint stride_r1;
+
     uint blk_size;
     uint n_blocks;
     uint row0;
@@ -68,6 +75,12 @@ layout(std140, binding = 0) uniform Params {
 };
 
 #define NEG_INF_SCORE -3.4028235e38
+
+#if defined(KV_ROWS)
+#define KV_ROW(i3, j) uint(max(kv_rows[offset_rows + (i3) * stride_r1 + (j)], 0))
+#else
+#define KV_ROW(i3, j) (j)
+#endif
 
 #if defined(K_Q8_0) || defined(K_Q4_0) || defined(K_Q4_1) || defined(K_Q5_0) || defined(K_Q5_1) || defined(K_IQ4_NL)
 #define K_QUANT
@@ -304,9 +317,9 @@ void main() {
 #endif
         if (any(visible)) {
 #if defined(K_QUANT)
-            uint kj = (k_base + j * stride_k1) * 32u;
+            uint kj = (k_base + KV_ROW(i3, j) * stride_k1) * 32u;
 #else
-            uint kj = k_base + j * stride_k1;
+            uint kj = k_base + KV_ROW(i3, j) * stride_k1;
 #endif
             vec4 d = vec4(0.0);
             for (uint a = 0u; a < uint(DK / 4); a++) {
@@ -390,9 +403,9 @@ void main() {
             vec4 pj = p_sh[jj];
             if (any(notEqual(pj, vec4(0.0)))) {
 #if defined(V_QUANT)
-                uint vj = (v_base + (b * blk_size + jj) * stride_v1) * 32u;
+                uint vj = (v_base + KV_ROW(i3, b * blk_size + jj) * stride_v1) * 32u;
 #else
-                uint vj = v_base + (b * blk_size + jj) * stride_v1;
+                uint vj = v_base + KV_ROW(i3, b * blk_size + jj) * stride_v1;
 #endif
                 vec4 vv = load_v4(vj + 4u * d4);
                 acc0 += pj.x * vv;
@@ -474,9 +487,9 @@ void main() {
 #endif
         if (visible) {
 #if defined(K_QUANT)
-            uint kj = (k_base + j * stride_k1) * 32u;
+            uint kj = (k_base + KV_ROW(i3, j) * stride_k1) * 32u;
 #else
-            uint kj = k_base + j * stride_k1;
+            uint kj = k_base + KV_ROW(i3, j) * stride_k1;
 #endif
             float d = 0.0;
             for (uint a = 0u; a < uint(DK / 4); a++) {
@@ -544,9 +557,9 @@ void main() {
             float pj = p_sh[jj];
             if (pj != 0.0) {
 #if defined(V_QUANT)
-                uint vj = (v_base + (b * blk_size + jj) * stride_v1) * 32u;
+                uint vj = (v_base + KV_ROW(i3, b * blk_size + jj) * stride_v1) * 32u;
 #else
-                uint vj = v_base + (b * blk_size + jj) * stride_v1;
+                uint vj = v_base + KV_ROW(i3, b * blk_size + jj) * stride_v1;
 #endif
                 accg += pj * load_v4(vj + 4u * d4g);
             }
@@ -574,9 +587,9 @@ void main() {
             float pj = p_sh[jj];
             if (pj != 0.0) {
 #if defined(V_QUANT)
-                uint vj = (v_base + (b * blk_size + jj) * stride_v1) * 32u;
+                uint vj = (v_base + KV_ROW(i3, b * blk_size + jj) * stride_v1) * 32u;
 #else
-                uint vj = v_base + (b * blk_size + jj) * stride_v1;
+                uint vj = v_base + KV_ROW(i3, b * blk_size + jj) * stride_v1;
 #endif
                 acc += pj * load_v4(vj + 4u * d4);
             }
