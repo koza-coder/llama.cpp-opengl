@@ -2672,7 +2672,9 @@ static void ggml_opengl_flash_attn_ext(gl_device_ctx & dev, ggml_tensor * dst) {
     gl_pipeline & pipeline = ggml_opengl_get_pipeline(dev, "flash_attn", glsl_flash_attn, defines);
     // prompts: 4 query rows of one head per workgroup share each K / V load (MQ4 in flash_attn.comp)
     const uint32_t n_q_rows = (uint32_t) q->ne[1];
-    const bool     mq4      = n_q_rows >= 4 && n_q_rows % 4 == 0 && k->ne[0] <= 256 && v->ne[0] <= 256;
+    // head sizes below 40 (not in the test-backend-ops FA list) stay on the one-row pass: the MQ4 pass at DK = DV = 32
+    // makes the MTT S80 driver abort the process at dispatch ("LLVM ERROR: barrierOp in dynamic branch", exp1309/exp1310)
+    const bool     mq4      = n_q_rows >= 4 && n_q_rows % 4 == 0 && k->ne[0] >= 40 && v->ne[0] >= 40 && k->ne[0] <= 256 && v->ne[0] <= 256;
     std::vector<std::string> mq4_defines = defines;
     mq4_defines.push_back("MQ4");
     gl_pipeline * pipeline_mq4 = mq4 ? &ggml_opengl_get_pipeline(dev, "flash_attn", glsl_flash_attn, mq4_defines) : nullptr;
