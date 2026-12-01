@@ -44,24 +44,29 @@ void main() {
     const uint src_row = offset_src + i3 * stride_src3 + i2 * stride_src2 + i1 * stride_src1;
     const uint dst_row = offset_dst + i3 * stride_dst3 + i2 * stride_dst2 + i1 * stride_dst1;
 
-    float carry = 0.0;
-    for (uint base = 0; base < ne0; base += WG_SIZE) {
-        const uint idx = base + gtid.x;
-        sdata[gtid.x] = idx < ne0 ? LOAD_F32(src, src_row + idx) : 0.0;
-        barrier();
+    // Chunked scan: every thread owns one contiguous chunk of the row. Pass 1 sums the chunk, then a
+    // Hillis-Steele scan over the WG_SIZE partial sums (the only barriers, all in constant-trip code:
+    // the MTT S80 shader compiler rejects a barrier inside a loop whose bound is a uniform), pass 2
+    // rewrites the chunk with the running prefix. The CPU sums serially, so rounding differs, not value.
+    const uint chunk = (ne0 + uint(WG_SIZE) - 1u) / uint(WG_SIZE);
+    const uint c_beg = min(gtid.x * chunk, ne0);
+    const uint c_end = min(c_beg + chunk, ne0);
 
-        // Hillis-Steele: read the partner before writing, so the two need separate barriers
-        for (uint off = 1; off < WG_SIZE; off <<= 1) {
-            const float add = gtid.x >= off ? sdata[gtid.x - off] : 0.0;
-            barrier();
-            sdata[gtid.x] += add;
-            barrier();
-        }
-        if (idx < ne0) {
-            STORE_F32(dst, dst_row + idx, sdata[gtid.x] + carry);
-        }
+    float part = 0.0;
+    for (uint i = c_beg; i < c_end; i++) {
+        part += LOAD_F32(src, src_row + i);
+    }
+    sdata[gtid.x] = part;
+    barrier();
+    for (uint off = 1; off < WG_SIZE; off <<= 1) {
+        const float add = gtid.x >= off ? sdata[gtid.x - off] : 0.0;
         barrier();
-        carry += sdata[WG_SIZE - 1];
+        sdata[gtid.x] += add;
         barrier();
+    }
+    float run = gtid.x > 0u ? sdata[gtid.x - 1u] : 0.0;
+    for (uint i = c_beg; i < c_end; i++) {
+        run += LOAD_F32(src, src_row + i);
+        STORE_F32(dst, dst_row + i, run);
     }
 }

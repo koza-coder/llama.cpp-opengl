@@ -2641,6 +2641,7 @@ static void ggml_opengl_flash_attn_ext(gl_device_ctx & dev, ggml_tensor * dst) {
     ggml_tensor * v     = dst->src[2];
     ggml_tensor * mask  = dst->src[3];
     ggml_tensor * sinks = dst->src[4];
+    ggml_tensor * rows  = dst->src[5];   // ggml_flash_attn_ext_rows: K/V row list per q slice
 
     float       scale         = ggml_get_op_params_f32(dst, 0);
     const float max_bias      = ggml_get_op_params_f32(dst, 1);
@@ -2662,13 +2663,18 @@ static void ggml_opengl_flash_attn_ext(gl_device_ctx & dev, ggml_tensor * dst) {
     if (logit_softcap != 0.0f) {
         defines.push_back("SOFTCAP");
     }
+    if (rows) {
+        defines.push_back("KV_ROWS");
+    }
     // pass 1 runs a workgroup per row and block of WG_SIZE KV entries: a thread per row with DV/4 vec4
     // accumulators each was wrong at head size >= 128 on the AMD GL compiler (exp27) or crashed it (exp28-exp30)
     const uint32_t blk = GGML_GL_WG_SIZE;
     gl_pipeline & pipeline = ggml_opengl_get_pipeline(dev, "flash_attn", glsl_flash_attn, defines);
     // prompts: 4 query rows of one head per workgroup share each K / V load (MQ4 in flash_attn.comp)
     const uint32_t n_q_rows = (uint32_t) q->ne[1];
-    const bool     mq4      = n_q_rows >= 4 && n_q_rows % 4 == 0 && k->ne[0] <= 256 && v->ne[0] <= 256;
+    // head sizes below 40 (not in the test-backend-ops FA list) stay on the one-row pass: the MQ4 pass at DK = DV = 32
+    // makes the MTT S80 driver abort the process at dispatch ("LLVM ERROR: barrierOp in dynamic branch", exp1309/exp1310)
+    const bool     mq4      = n_q_rows >= 4 && n_q_rows % 4 == 0 && k->ne[0] >= 40 && v->ne[0] >= 40 && k->ne[0] <= 256 && v->ne[0] <= 256;
     std::vector<std::string> mq4_defines = defines;
     mq4_defines.push_back("MQ4");
     gl_pipeline * pipeline_mq4 = mq4 ? &ggml_opengl_get_pipeline(dev, "flash_attn", glsl_flash_attn, mq4_defines) : nullptr;
@@ -2686,6 +2692,7 @@ static void ggml_opengl_flash_attn_ext(gl_device_ctx & dev, ggml_tensor * dst) {
     const gl_binding bm = ggml_opengl_bind_tensor(dev, mask ? mask : q);
     const gl_binding bs = ggml_opengl_bind_tensor(dev, sinks ? sinks : q);
     const gl_binding bd = ggml_opengl_bind_tensor(dev, dst);
+    const gl_binding br = rows ? ggml_opengl_bind_tensor(dev, rows) : gl_binding{};
     const size_t     tk = ggml_type_size(k->type);
     const size_t     tv = ggml_type_size(v->type);
 
@@ -2693,7 +2700,7 @@ static void ggml_opengl_flash_attn_ext(gl_device_ctx & dev, ggml_tensor * dst) {
     const float    n_head_log2 = (float) (1u << (uint32_t) floor(log2((double) n_head)));
     const float    m0          = powf(2.0f, -(max_bias) / n_head_log2);
     const float    m1          = powf(2.0f, -(max_bias / 2.0f) / n_head_log2);
-    const uint32_t n_kv        = (uint32_t) k->ne[1];
+    const uint32_t n_kv        = (uint32_t) (rows ? rows->ne[0] : k->ne[1]);   // mask columns
     const uint32_t n_blocks    = CEIL_DIV(n_kv, blk);
 
     std::vector<uint32_t> params = {
@@ -2708,6 +2715,7 @@ static void ggml_opengl_flash_attn_ext(gl_device_ctx & dev, ggml_tensor * dst) {
         (uint32_t) (q->ne[2] / v->ne[2]), (uint32_t) (q->ne[3] / v->ne[3]),
         ggml_opengl_u32_from_f32(scale), ggml_opengl_u32_from_f32(max_bias), ggml_opengl_u32_from_f32(logit_softcap),
         ggml_opengl_u32_from_f32(n_head_log2), ggml_opengl_u32_from_f32(m0), ggml_opengl_u32_from_f32(m1),
+        rows ? br.elem_offset : 0u, rows ? (uint32_t) (rows->nb[1] / sizeof(int32_t)) : 0u,
         blk, n_blocks, 0, 0,   // blk_size, n_blocks, row0, n_rows
     };
     const size_t row0_idx = params.size() - 2;
@@ -2738,17 +2746,19 @@ static void ggml_opengl_flash_attn_ext(gl_device_ctx & dev, ggml_tensor * dst) {
         dev.fa_tmp_size = size;
     }
     const gl_binding bt = { dev.fa_tmp, 0, dev.fa_tmp_size, 0 };
+    std::vector<gl_binding> binds = { bq, bk, bv, bm, bs, bd, bt };
+    if (rows) {
+        binds.push_back(br);
+    }
 
     for (uint64_t row0 = 0, n = 0; row0 < n_rows; row0 += n) {
         n = std::min(n_rows - row0, tmp_rows);
         params[row0_idx]     = (uint32_t) row0;
         params[row0_idx + 1] = (uint32_t) n;
         if (use_mq4) {
-            ggml_opengl_dispatch(dev, *pipeline_mq4, params, { bq, bk, bv, bm, bs, bd, bt },
-                                 (uint32_t) (n / 4) * n_blocks);
+            ggml_opengl_dispatch(dev, *pipeline_mq4, params, binds, (uint32_t) (n / 4) * n_blocks);
         } else {
-            ggml_opengl_dispatch(dev, pipeline, params, { bq, bk, bv, bm, bs, bd, bt },
-                                 (uint32_t) n * n_blocks);
+            ggml_opengl_dispatch(dev, pipeline, params, binds, (uint32_t) n * n_blocks);
         }
         ggml_opengl_dispatch(dev, combine, params, { bq, bk, bv, bm, bs, bd, bt }, CEIL_DIV((uint32_t) n, (uint32_t) GGML_GL_WG_SIZE));
     }
@@ -3432,6 +3442,7 @@ static int ggml_opengl_try_fuse(gl_device_ctx & dev, const ggml_cgraph * cgraph,
         ggml_tensor * bias = add->src[0] == mm ? add->src[1] : add->src[0];
         if (mm->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 || bias->type != GGML_TYPE_F32 ||
             !ggml_are_same_shape(add, mm) || !ggml_is_contiguous(add) || ggml_nrows(bias) != 1 ||
+            bias == mm->src[1] || add->data == mm->src[1]->data ||   // b += mul_mat(a, b): src1 would be overwritten while read
             bias->ne[0] != mm->ne[0] || bias->nb[0] != sizeof(float) || ggml_is_empty(mm) ||
             ggml_opengl_mul_mat_use_tiled(dev, mm->src[0], mm)) {
             return 0;
@@ -3897,6 +3908,10 @@ static bool ggml_backend_opengl_device_supports_op(ggml_backend_dev_t dev, const
             return raw_ok(op->type) && src0->type == op->type;
         case GGML_OP_GATED_DELTA_NET:
             {
+                // upstream GDN replay (op param 1 = n_pend, src[6..8] + n_rep, speculative decoding): not implemented
+                if (ggml_get_op_params_i32(op, 1) != 0) {
+                    return false;
+                }
                 // f32 everywhere, rows of S_v (<= 512, one workgroup) elements, q/k head size equal to S_v
                 const ggml_tensor * v = op->src[2];
                 bool ok = op->type == GGML_TYPE_F32 && v->ne[0] <= 512 &&
@@ -4212,8 +4227,12 @@ static bool ggml_backend_opengl_device_supports_op(ggml_backend_dev_t dev, const
                    (!op->src[2] || op->src[2]->type == GGML_TYPE_F32);
         case GGML_OP_FLASH_ATTN_EXT:
             {
-                // K/V row lists (ggml_flash_attn_ext_rows) are not supported
-                if (op->src[5] != nullptr) {
+                // K/V row lists (ggml_flash_attn_ext_rows): contiguous I32 [n_cols, n_slices]
+                if (op->src[5] != nullptr && (op->src[5]->type != GGML_TYPE_I32 || !ggml_is_contiguous(op->src[5]))) {
+                    return false;
+                }
+                // indexed bias (ggml_flash_attn_ext_add_indexed_bias: src[6] table, src[7] indices) is not implemented
+                if (ggml_flash_attn_ext_has_indexed_bias(op)) {
                     return false;
                 }
                 // f32/f16/bf16 and q8_0/q4_0/q4_1/q5_0/q5_1/iq4_nl KV, f16 mask, head sizes up to 576 and multiples of 4
@@ -4280,6 +4299,11 @@ static bool ggml_backend_opengl_device_supports_op(ggml_backend_dev_t dev, const
                     return false;
             }
         case GGML_OP_MUL_MAT:
+            // weight / activation scales (ggml_mul_mat_ext, upstream a38695013: src[2] / src[3]; NVFP4 and F8_E4M3 always
+            // have one) are not implemented
+            if (op->src[2] != nullptr || op->src[3] != nullptr) {
+                return false;
+            }
             // contiguous rows. Float weights (f32 / f16 / bf16): any k, f32 or f16 columns. Q4_0 / Q4_1 / Q5_0 / Q5_1 /
             // Q8_0 / Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / IQ* / MXFP4 / NVFP4 / TQ2_0 / Q1_0 / Q2_0 weights: whole blocks, f32 columns
             if (src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q4_1 || src0->type == GGML_TYPE_Q5_0 ||
@@ -4299,6 +4323,10 @@ static bool ggml_backend_opengl_device_supports_op(ggml_backend_dev_t dev, const
                    (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16) && op->type == GGML_TYPE_F32 &&
                    src0->nb[0] == ggml_type_size(src0->type) && src1->nb[0] == ggml_type_size(src1->type);
         case GGML_OP_MUL_MAT_ID:
+            // weight / activation scales (ggml_mul_mat_id_ext: src[3] / src[4]) are not implemented
+            if (op->src[3] != nullptr || op->src[4] != nullptr) {
+                return false;
+            }
             // same weight types as MUL_MAT, f32 columns, i32 ids
             if (op->src[2]->type != GGML_TYPE_I32 || src1->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
                 src0->nb[0] != ggml_type_size(src0->type) || src1->nb[0] != 4 || op->nb[0] != 4) {
