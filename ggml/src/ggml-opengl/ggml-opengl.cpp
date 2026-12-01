@@ -3432,6 +3432,7 @@ static int ggml_opengl_try_fuse(gl_device_ctx & dev, const ggml_cgraph * cgraph,
         ggml_tensor * bias = add->src[0] == mm ? add->src[1] : add->src[0];
         if (mm->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 || bias->type != GGML_TYPE_F32 ||
             !ggml_are_same_shape(add, mm) || !ggml_is_contiguous(add) || ggml_nrows(bias) != 1 ||
+            bias == mm->src[1] || add->data == mm->src[1]->data ||   // b += mul_mat(a, b): src1 would be overwritten while read
             bias->ne[0] != mm->ne[0] || bias->nb[0] != sizeof(float) || ggml_is_empty(mm) ||
             ggml_opengl_mul_mat_use_tiled(dev, mm->src[0], mm)) {
             return 0;
