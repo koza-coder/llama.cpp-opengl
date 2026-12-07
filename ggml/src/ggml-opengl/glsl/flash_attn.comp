@@ -214,7 +214,50 @@ vec4 load_v4(uint i) {
 }
 #endif
 
-#if defined(COMBINE)
+#if defined(COMBINE_PAR)
+// exp1387: one thread per (row, vec4 of the output row). Same maths per output value as the loop version below (same block order),
+// but the row's DV values are spread over DV / 4 threads: decode has few rows, and the one-thread-per-row version ran DV x n_blocks exp() each.
+void main() {
+    uint gi = flat_index(gl_GlobalInvocationID, nwg_x);
+    uint t  = gi / uint(DV / 4);
+    uint d4 = gi % uint(DV / 4);
+    if (t >= n_rows) {
+        return;
+    }
+    uint row = row0 + t;
+    uint i2  = row % n_head;
+
+    float M = NEG_INF_SCORE;
+    for (uint b = 0u; b < n_blocks; b++) {
+        M = max(M, uintBitsToFloat(tmp[(t * n_blocks + b) * uint(DV + 1)]));
+    }
+#if defined(HAS_SINKS)
+    float sink = uintBitsToFloat(sinks[offset_sinks + i2]);
+    M = max(M, sink);
+#endif
+    float S = 0.0;
+    vec4  acc = vec4(0.0);
+    for (uint b = 0u; b < n_blocks; b++) {
+        uint  base = (t * n_blocks + b) * uint(DV + 1);
+        float s    = uintBitsToFloat(tmp[base]);
+        if (s > NEG_INF_SCORE) {   // NEG_INF_SCORE: every entry of the block masked
+            float w = exp(s - M);
+            S += w;
+            uint a = base + 1u + 4u * d4;
+            acc += w * vec4(uintBitsToFloat(tmp[a]), uintBitsToFloat(tmp[a + 1u]), uintBitsToFloat(tmp[a + 2u]), uintBitsToFloat(tmp[a + 3u]));
+        }
+    }
+#if defined(HAS_SINKS)
+    S += exp(sink - M);
+#endif
+    float inv      = S == 0.0 ? 0.0 : 1.0 / S;
+    uint  dst_base = offset_dst + row * uint(DV) + 4u * d4;
+    dst[dst_base]      = floatBitsToUint(acc.x * inv);
+    dst[dst_base + 1u] = floatBitsToUint(acc.y * inv);
+    dst[dst_base + 2u] = floatBitsToUint(acc.z * inv);
+    dst[dst_base + 3u] = floatBitsToUint(acc.w * inv);
+}
+#elif defined(COMBINE)
 void main() {
     uint t = flat_index(gl_GlobalInvocationID, nwg_x);
     if (t >= n_rows) {

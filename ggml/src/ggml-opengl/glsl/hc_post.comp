@@ -4,6 +4,7 @@
 //   dst[i, d, t] = x[i, t] * post[d, t] + sum_s residual[i, s, t] * comb[d, s, t]    (HAS_COMB)
 //   dst[i, d, t] = x[i, t] * post[d, t] + residual[i, d, t]                          (no comb: identity)
 // f32; offsets and strides in elements, element 0 of every tensor contiguous.
+// GATE (exp1387): post = gate_out * sigmoid(gate_in * raw post), the SCALE -> SIGMOID -> SCALE chain of qwen4exp's hc_combine fused in.
 
 layout(local_size_x = WG_SIZE) in;
 
@@ -32,6 +33,8 @@ layout(std140, binding = 0) uniform Params {
     uint n_embd;
     uint hc;
     uint n_out;
+    uint gate_in_bits;
+    uint gate_out_bits;
 
     uint nwg_x;
 };
@@ -45,7 +48,11 @@ void main() {
     uint d  = (i / n_embd) % hc;
     uint t  = i / (n_embd * hc);
 
-    float sum = LOAD_F32(x_buf, offset_x + i0 + t * stride_x1) * LOAD_F32(p_buf, offset_p + d + t * stride_p1);
+    float pv = LOAD_F32(p_buf, offset_p + d + t * stride_p1);
+#if defined(GATE)
+    pv = uintBitsToFloat(gate_out_bits) * (1.0 / (1.0 + exp(-(uintBitsToFloat(gate_in_bits) * pv))));
+#endif
+    float sum = LOAD_F32(x_buf, offset_x + i0 + t * stride_x1) * pv;
 #if defined(HAS_COMB)
     for (uint s = 0u; s < hc; s++) {
         sum += LOAD_F32(r_buf, offset_r + i0 + s * stride_r1 + t * stride_r2) *

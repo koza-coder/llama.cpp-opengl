@@ -2253,13 +2253,19 @@ static void ggml_opengl_repeat(gl_device_ctx & dev, ggml_tensor * src, ggml_tens
 }
 
 // one workgroup per state row (see gated_delta_net.comp), all tokens in one dispatch
-static void ggml_opengl_hc_post(gl_device_ctx & dev, ggml_tensor * dst) {
+// gate_raw != nullptr: the post weights are gate_out * sigmoid(gate_in * gate_raw) (fused chain, exp1387), dst->src[2] is not read
+static void ggml_opengl_hc_post(gl_device_ctx & dev, ggml_tensor * dst, ggml_tensor * gate_raw = nullptr, float gate_in = 1.0f,
+                                float gate_out = 1.0f) {
     ggml_tensor * x    = dst->src[0];
     ggml_tensor * r    = dst->src[1];
-    ggml_tensor * post = dst->src[2];
+    ggml_tensor * post = gate_raw ? gate_raw : dst->src[2];
     ggml_tensor * comb = dst->src[3];
 
-    gl_pipeline & pipeline = ggml_opengl_get_pipeline(dev, "hc_post", glsl_hc_post, { comb ? "HAS_COMB" : "NO_COMB" });
+    std::vector<std::string> hc_defines = { comb ? "HAS_COMB" : "NO_COMB" };
+    if (gate_raw) {
+        hc_defines.push_back("GATE");
+    }
+    gl_pipeline & pipeline = ggml_opengl_get_pipeline(dev, gate_raw ? "hc_post_gate" : "hc_post", glsl_hc_post, hc_defines);
 
     const ggml_tensor * c     = comb ? comb : r;   // without comb the slot is unused; bind residual again
     const gl_binding    bx    = ggml_opengl_bind_tensor(dev, x);
@@ -2273,7 +2279,7 @@ static void ggml_opengl_hc_post(gl_device_ctx & dev, ggml_tensor * dst) {
         bx.elem_offset, br.elem_offset, bp.elem_offset, bc.elem_offset, bd.elem_offset,
         (uint32_t) (x->nb[1] / 4), (uint32_t) (r->nb[1] / 4), (uint32_t) (r->nb[2] / 4), (uint32_t) (post->nb[1] / 4),
         (uint32_t) (c->nb[1] / 4), (uint32_t) (c->nb[2] / 4), (uint32_t) (dst->nb[1] / 4), (uint32_t) (dst->nb[2] / 4),
-        (uint32_t) x->ne[0], (uint32_t) r->ne[1], n_out,
+        (uint32_t) x->ne[0], (uint32_t) r->ne[1], n_out, ggml_opengl_u32_from_f32(gate_in), ggml_opengl_u32_from_f32(gate_out),
     };
     ggml_opengl_dispatch(dev, pipeline, params, { bx, br, bp, bc, bd }, CEIL_DIV(n_out, (uint32_t) GGML_GL_WG_SIZE));
 }
@@ -2683,6 +2689,12 @@ static void ggml_opengl_flash_attn_ext(gl_device_ctx & dev, ggml_tensor * dst) {
     if (sinks) {
         combine_defines.push_back("HAS_SINKS");
     }
+    // exp1387: pass 2 with a thread per (row, vec4 of the output row); GGML_OPENGL_FA_COMBINE_PAR=0 = one thread per row
+    static const char * par_env = getenv("GGML_OPENGL_FA_COMBINE_PAR");
+    const bool          combine_par = par_env ? atoi(par_env) != 0 : true;
+    if (combine_par) {
+        combine_defines.push_back("COMBINE_PAR");
+    }
     gl_pipeline & combine = ggml_opengl_get_pipeline(dev, "flash_attn", glsl_flash_attn, combine_defines);
 
     // a missing mask or sinks tensor: q is bound in its slot and never read
@@ -2760,7 +2772,8 @@ static void ggml_opengl_flash_attn_ext(gl_device_ctx & dev, ggml_tensor * dst) {
         } else {
             ggml_opengl_dispatch(dev, pipeline, params, binds, (uint32_t) n * n_blocks);
         }
-        ggml_opengl_dispatch(dev, combine, params, { bq, bk, bv, bm, bs, bd, bt }, CEIL_DIV((uint32_t) n, (uint32_t) GGML_GL_WG_SIZE));
+        ggml_opengl_dispatch(dev, combine, params, { bq, bk, bv, bm, bs, bd, bt },
+                             CEIL_DIV((uint32_t) n * (combine_par ? (uint32_t) (v->ne[0] / 4) : 1u), (uint32_t) GGML_GL_WG_SIZE));
     }
 }
 
@@ -3430,11 +3443,56 @@ static void ggml_backend_opengl_free(ggml_backend_t backend) {
     delete backend;
 }
 
+// [SCALE ->] SIGMOID -> SCALE feeding DSV4_HC_POST src[2] (qwen4exp hc_combine; port of exp1383, upstream CUDA fusion.cu): one dispatch.
+// GGML_OPENGL_NO_FUSE=1 / GGML_OPENGL_HC_GATE=0 encode every node on its own. Returns the nodes used, 0 = no match.
+static int ggml_opengl_try_fuse_hc_post_gate(gl_device_ctx & dev, const ggml_cgraph * cgraph, int i) {
+    static const char * hg_env = getenv("GGML_OPENGL_HC_GATE");
+    if (hg_env && atoi(hg_env) == 0) {
+        return 0;
+    }
+    const bool four = cgraph->nodes[i]->op == GGML_OP_SCALE;
+    const int  n    = four ? 4 : 3;
+    if (four) {
+        if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { i + 3 }) ||
+            !ggml_check_edges(cgraph, i, { { 1, 0, 0 }, { 2, 0, 1 }, { 3, 2, 2 } })) {
+            return 0;
+        }
+    } else {
+        if (!ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { i + 2 }) ||
+            !ggml_check_edges(cgraph, i, { { 1, 0, 0 }, { 2, 2, 1 } })) {
+            return 0;
+        }
+    }
+    const ggml_tensor * scale_in  = four ? cgraph->nodes[i] : nullptr;
+    const ggml_tensor * sigmoid   = cgraph->nodes[four ? i + 1 : i];
+    const ggml_tensor * scale_out = cgraph->nodes[i + n - 2];
+    ggml_tensor *       hc_post   = cgraph->nodes[i + n - 1];
+    ggml_tensor *       raw       = four ? scale_in->src[0] : sigmoid->src[0];
+    if (ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID || ggml_get_op_params_f32(scale_out, 1) != 0.0f ||
+        (scale_in != nullptr && ggml_get_op_params_f32(scale_in, 1) != 0.0f) || raw->type != GGML_TYPE_F32 ||
+        raw->nb[0] != sizeof(float) || scale_out->type != GGML_TYPE_F32 || !ggml_are_same_shape(raw, scale_out) ||
+        hc_post->type != GGML_TYPE_F32) {
+        return 0;
+    }
+    // the allocator may reuse the memory of the dead raw weights for hc_post's output: the fused kernel still reads them
+    // while other threads write, so the two byte ranges must not overlap (upstream: ggml_cuda_check_fusion_memory_ranges)
+    const char * ra = (const char *) raw->data;
+    const char * da = (const char *) hc_post->data;
+    if (ra < da + ggml_nbytes(hc_post) && da < ra + ggml_nbytes(raw)) {
+        return 0;
+    }
+    ggml_opengl_hc_post(dev, hc_post, raw, scale_in ? ggml_get_op_params_f32(scale_in, 0) : 1.0f, ggml_get_op_params_f32(scale_out, 0));
+    return n;
+}
+
 // RMS_NORM followed by a MUL with one f32 weight row of the same width, or a mat-vec MUL_MAT followed by an ADD
 // of one f32 bias row -> one dispatch; returns the nodes used
 static int ggml_opengl_try_fuse(gl_device_ctx & dev, const ggml_cgraph * cgraph, int i) {
     if (dev.no_fuse) {
         return 0;
+    }
+    if (cgraph->nodes[i]->op == GGML_OP_SCALE || cgraph->nodes[i]->op == GGML_OP_UNARY) {
+        return ggml_opengl_try_fuse_hc_post_gate(dev, cgraph, i);
     }
     ggml_tensor * mm = cgraph->nodes[i];
     if (mm->op == GGML_OP_MUL_MAT && ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD })) {
