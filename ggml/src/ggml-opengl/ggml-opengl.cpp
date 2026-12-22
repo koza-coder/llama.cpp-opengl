@@ -1137,8 +1137,13 @@ static void ggml_opengl_cpy(gl_device_ctx & dev, ggml_tensor * src, ggml_tensor 
 
 static void ggml_opengl_binary_op(gl_device_ctx & dev, ggml_tensor * src0, ggml_tensor * src1, ggml_tensor * dst) {
     const std::string op_define = std::string("OP_") + ggml_op_name(dst->op);   // OP_ADD, OP_SUB, OP_MUL, OP_DIV
-    gl_pipeline & pipeline = ggml_opengl_get_pipeline(dev, "binary", glsl_binary,
-                                                      { ggml_opengl_type_define(dst->type, "TYPE"), op_define });
+    std::vector<std::string> defines = { ggml_opengl_type_define(dst->type, "TYPE"), op_define };
+    // In-place operations on permuted views must write back at the input strides.
+    if (!ggml_is_contiguous(dst)) {
+        GGML_ASSERT(dst->type == GGML_TYPE_F32 && ggml_are_same_stride(src0, dst));
+        defines.push_back("DST_SRC0_STRIDES");
+    }
+    gl_pipeline & pipeline = ggml_opengl_get_pipeline(dev, "binary", glsl_binary, defines);
 
     const gl_binding b0 = ggml_opengl_bind_tensor(dev, src0);
     const gl_binding b1 = ggml_opengl_bind_tensor(dev, src1);
@@ -1222,10 +1227,17 @@ static void ggml_opengl_concat(gl_device_ctx & dev, ggml_tensor * src0, ggml_ten
 
 static void ggml_opengl_pad(gl_device_ctx & dev, ggml_tensor * src, ggml_tensor * dst) {
     std::vector<std::string> defines;
-    if (ggml_get_op_params_i32(dst, 8) != 0) {
+    const bool circular = ggml_get_op_params_i32(dst, 8) != 0;
+    if (circular) {
         defines.push_back("CIRCULAR");
     }
     gl_pipeline & pipeline = ggml_opengl_get_pipeline(dev, "pad", glsl_pad, defines);
+    // Reduce circular offsets to one period before the shader's unsigned subtraction.
+    auto left_pad = [&](int dim) {
+        const int32_t pad = ggml_get_op_params_i32(dst, 2 * dim);
+        const int64_t size = src->ne[dim];
+        return (uint32_t) (circular && size > 0 ? (pad % size + size) % size : pad);
+    };
 
     const gl_binding bs = ggml_opengl_bind_tensor(dev, src);
     const gl_binding bd = ggml_opengl_bind_tensor(dev, dst);
@@ -1236,8 +1248,7 @@ static void ggml_opengl_pad(gl_device_ctx & dev, ggml_tensor * src, ggml_tensor 
         (uint32_t) (src->nb[0] / 4), (uint32_t) (src->nb[1] / 4), (uint32_t) (src->nb[2] / 4), (uint32_t) (src->nb[3] / 4),
         (uint32_t) src->ne[0], (uint32_t) src->ne[1], (uint32_t) src->ne[2], (uint32_t) src->ne[3],
         (uint32_t) dst->ne[0], (uint32_t) dst->ne[1], (uint32_t) dst->ne[2], ne,
-        (uint32_t) ggml_get_op_params_i32(dst, 0), (uint32_t) ggml_get_op_params_i32(dst, 2),
-        (uint32_t) ggml_get_op_params_i32(dst, 4), (uint32_t) ggml_get_op_params_i32(dst, 6),
+        left_pad(0), left_pad(1), left_pad(2), left_pad(3),
     };
     ggml_opengl_dispatch(dev, pipeline, params, { bs, bd }, CEIL_DIV(ne, (uint32_t) GGML_GL_WG_SIZE));
 }
@@ -3908,7 +3919,8 @@ static bool ggml_backend_opengl_device_supports_op(ggml_backend_dev_t dev, const
         case GGML_OP_MUL:
         case GGML_OP_DIV:
             return (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16) &&
-                   src0->type == op->type && src1->type == op->type;
+                   src0->type == op->type && src1->type == op->type &&
+                   (ggml_is_contiguous(op) || (op->type == GGML_TYPE_F32 && ggml_are_same_stride(src0, op)));
         case GGML_OP_SCALE:
             return op->type == GGML_TYPE_F32 && src0->type == GGML_TYPE_F32;
         case GGML_OP_FILL:
