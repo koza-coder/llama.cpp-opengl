@@ -16,6 +16,17 @@
 #endif
 
 #define ROWS (WG_SIZE / TPR)
+#if defined(SPLIT_S)
+#undef  WG_SIZE   // 128 * SPLIT_S; the layout needs a plain number
+#if SPLIT_S == 4
+#define WG_SIZE 512
+#else
+#define WG_SIZE 256
+#endif
+#define ROW_SPAN (16 * SPLIT_M)   // exp1549: see split_dot
+#else
+#define ROW_SPAN ROWS
+#endif
 
 layout(local_size_x = WG_SIZE) in;
 
@@ -66,7 +77,9 @@ layout(std140, binding = 0) uniform Params {
     uint nwg_x;
 };
 
-#if TPR > 1
+#if defined(SPLIT_S)
+shared float split_part[SPLIT_M * WG_SIZE];
+#elif TPR > 1
 shared float partial[MAX_COLS][WG_SIZE];
 #endif
 
@@ -98,13 +111,112 @@ float load_src1(uint i) {
 
 #include "quant_tables.glsl"
 
+#if defined(SPLIT_S)
+// exp1549 (DX12 exp1536, exp1537): one column. 128 threads cover 256 columns of 16 rows (8 threads per row, 32 weights each), the SPLIT_S groups of
+// 128 threads take every SPLIT_S-th piece of 256 columns. A thread does SPLIT_M rows with the same 32 src1 values. The bits of the weights are masked
+// but not shifted (shifts are slow on the MTT S80): one sum per byte position, scaled once at the end.
+#define SPLIT_P0 vec4(1.0, 1.0 / 256.0, 1.0 / 65536.0, 1.0 / 16777216.0)
+#define LOAD_UVEC4(w) uvec4(src0[(w)], src0[(w) + 1u], src0[(w) + 2u], src0[(w) + 3u])
+// sum of the masked bits (mask = same bits in all 4 bytes) of 16 bytes times 16 values
+float split_sum(uvec4 q, uint mask, vec4 y0, vec4 y1, vec4 y2, vec4 y3) {
+    uvec4 m4 = uvec4(1u, 0x100u, 0x10000u, 0x1000000u) * mask;
+    return dot(vec4(q.xxxx & m4) * y0 + vec4(q.yyyy & m4) * y1 + vec4(q.zzzz & m4) * y2 + vec4(q.wwww & m4) * y3, SPLIT_P0);
+}
+#define SPLIT_A(q, mask) split_sum(q, mask, ya0, ya1, ya2, ya3)
+#define SPLIT_C(q, mask) split_sum(q, mask, yc0, yc1, yc2, yc3)
+void split_dot(uint row_base[SPLIT_M], uint wv, uint pc, uint y_base, inout float acc[SPLIT_M]) {
+#if defined(SRC0_Q4_K) || defined(SRC0_Q5_K)
+    uint  pp = pc / 2u, bs = 16u * (pp & 1u);
+    bool  hi = pp >= 2u;
+    uint  m6 = hi ? 0xC0u : 0x3Fu, mh = hi ? 0xFu : 0u;
+    float f6 = hi ? 0.25 : 1.0;
+    uint  o0 = 64u * pp + 16u * (pc % 2u), o1 = o0 + 32u;            // the first of the two groups of 16 values
+#elif defined(SRC0_Q6_K)
+    uint  h16 = pc & 1u, pl = (pc >> 1) & 1u, hf = pc >> 2;          // 16 of the 32 l, ql plane, half of the block
+    uint  o0 = 128u * hf + 32u * pl + 16u * h16, o1 = o0 + 64u;
+#else
+    uint  o0 = 32u * pc, o1 = o0 + 16u;
+#endif
+    for (uint u = wv * 8u + pc; u < k / 32u; u += 8u * uint(SPLIT_S)) {
+        uint  blk = u / 8u, y0 = (y_base + blk * 256u + o0) >> 2, y1 = (y_base + blk * 256u + o1) >> 2;
+        vec4  ya0 = src1v[y0], ya1 = src1v[y0 + 1u], ya2 = src1v[y0 + 2u], ya3 = src1v[y0 + 3u];
+        vec4  yc0 = src1v[y1], yc1 = src1v[y1 + 1u], yc2 = src1v[y1 + 2u], yc3 = src1v[y1 + 3u];
+        float sy0 = dot(ya0 + ya1 + ya2 + ya3, vec4(1.0)), sy1 = dot(yc0 + yc1 + yc2 + yc3, vec4(1.0));
+        for (int r = 0; r < SPLIT_M; r++) {
+#if defined(SRC0_Q4_K) || defined(SRC0_Q5_K)
+#if defined(SRC0_Q4_K)
+            uint  w  = (row_base[r] + blk) * 36u;
+            uvec4 hd = LOAD_UVEC4(w), q = LOAD_UVEC4(w + 4u + 4u * pc);
+#else
+            uint  w  = (row_base[r] + blk) * 44u;
+            uvec4 hd = LOAD_UVEC4(w), q = LOAD_UVEC4(w + 12u + 4u * pc), h = LOAD_UVEC4(w + 4u + 4u * (pc % 2u));
+#endif
+            // the 6-bit scales and mins of the two sub-blocks 2 * pp and 2 * pp + 1
+            uint  hy = hd.y >> bs, hz = hd.z >> bs, hw = hd.w >> bs;
+            float sc0 = float(hy & m6) * f6 + float(hw & mh);
+            float sc1 = (float(hy & (m6 << 8)) * f6 + float(hw & (mh << 8))) / 256.0;
+            float mn0 = float(hz & m6) * f6 + float(hw & (mh << 4)) / 16.0;
+            float mn1 = (float(hz & (m6 << 8)) * f6 + float(hw & (mh << 12)) / 16.0) / 256.0;
+            float q0 = SPLIT_A(q, 0x0Fu), q1 = SPLIT_C(q, 0xF0u) / 16.0;
+#if defined(SRC0_Q5_K)
+            // fifth bit: bit 2 * pp (2 * pp + 1) of the qh bytes, worth 16
+            q0 += SPLIT_A(h, 1u << (2u * pp)) * (16.0 / float(1u << (2u * pp)));
+            q1 += SPLIT_C(h, 2u << (2u * pp)) * (8.0 / float(1u << (2u * pp)));
+#endif
+            acc[r] += f16_to_f32(hd.x) * (sc0 * q0 + sc1 * q1) - f16_to_f32(hd.x >> 16) * (mn0 * sy0 + mn1 * sy1);
+#elif defined(SRC0_Q6_K)
+            uint  base = (row_base[r] + blk) * 210u;
+            bool  ph = (base & 2u) != 0u;   // blocks start on 2 bytes; all windows share the phase
+            uint  aq = (base + 64u * hf + 32u * pl + 16u * h16) >> 2, ah = (base + 128u + 32u * hf + 16u * h16) >> 2, as = (base + 192u + 8u * hf) >> 2;
+            uvec4 q = LOAD_UVEC4(aq), h = LOAD_UVEC4(ah);
+            uint  s0 = src0[as], s1 = src0[as + 1u];
+            if (ph) {
+                q  = (q >> 16) | (uvec4(q.yzw, src0[aq + 4u]) << 16);
+                h  = (h >> 16) | (uvec4(h.yzw, src0[ah + 4u]) << 16);
+                s0 = (s0 >> 16) | (s1 << 16);
+                s1 = (s1 >> 16) | (src0[as + 2u] << 16);
+            }
+            uint dbits;
+            LOAD_U16_UNALIGNED(src0, base + 208u, dbits);
+            // 4 bits from ql, 2 more (worth 16 and 32) from qh, minus 32
+            float fh = 16.0 / float(1u << (2u * pl));
+            float q0 = SPLIT_A(q, 0x0Fu) + SPLIT_A(h, 3u << (2u * pl)) * fh - 32.0 * sy0;
+            float q1 = (SPLIT_C(q, 0xF0u) + SPLIT_C(h, 0x30u << (2u * pl)) * fh) / 16.0 - 32.0 * sy1;
+            uint  is = 2u * pl + h16;
+            acc[r] += f16_to_f32(dbits) * (float(SBYTE_OF(s0, is)) * q0 + float(SBYTE_OF(s1, is)) * q1);
+#else   // Q4_0
+            uint  base = (row_base[r] + u) * 18u, a0 = base >> 2;
+            bool  odd = (base & 2u) != 0u;
+            uvec4 w = LOAD_UVEC4(a0), n4 = uvec4(w.yzw, src0[a0 + 4u]);
+            uvec4 q = odd ? n4 : ((w >> 16) | (n4 << 16));
+            float d = f16_to_f32(odd ? (w.x >> 16) : w.x);
+            acc[r] += d * (SPLIT_A(q, 0x0Fu) + SPLIT_C(q, 0xF0u) / 16.0 - 8.0 * (sy0 + sy1));
+#endif
+        }
+    }
+}
+// one step of the sum over threads; no macro with arguments (refused by the Moore Threads compiler), and the barriers
+// after each step are written out in main because that compiler aborts on barriers inside loops
+void split_add(bool cond, uint tid, uint off) {
+    if (cond) {
+        for (int r = 0; r < SPLIT_M; r++) {
+            split_part[uint(r * WG_SIZE) + tid] += split_part[uint(r * WG_SIZE) + tid + off];
+        }
+    }
+}
+#endif
+
 void main() {
     uint tid       = gl_LocalInvocationID.x;
     uint lane      = tid % uint(TPR);
     uint wg_linear = gl_WorkGroupID.y * nwg_x + gl_WorkGroupID.x;
 
-    uint row_groups = (m + uint(ROWS) - 1u) / uint(ROWS);
+    uint row_groups = (m + uint(ROW_SPAN) - 1u) / uint(ROW_SPAN);
+#if defined(SPLIT_S)
+    uint row        = (wg_linear % row_groups) * uint(ROW_SPAN) + (tid % 128u) / 8u;   // the next rows of this thread: + 16 each
+#else
     uint row        = (wg_linear % row_groups) * uint(ROWS) + tid / uint(TPR);
+#endif
 #if defined(MMID)
     // one (id slot, token) pair per group of row groups; the id picks the expert matrix. Workgroups past the
     // pair count (2D fold) compute pair 0 and store nothing: no early return before the barriers.
@@ -145,6 +257,53 @@ void main() {
         src1_base[c] = offset_src1 + dst3_idx * stride_13 + dst2_idx * stride_12 + min(col0 + c, n - 1u) * stride_11;
     }
 #endif
+#if defined(SPLIT_S)
+    uint  wv = tid / 128u, pc = tid % 8u;
+    uint  row_base[SPLIT_M];
+    float acc[SPLIT_M];
+    for (int r = 0; r < SPLIT_M; r++) {
+        acc[r]      = 0.0;
+        row_base[r] = src0_base + (min(row + 16u * uint(r), m - 1u) - row) * stride_01;   // rows past the end repeat the last one and are not stored
+    }
+    if (wg_ok) {
+        split_dot(row_base, wv, pc, src1_base[0], acc);
+    }
+    for (int r = 0; r < SPLIT_M; r++) { split_part[uint(r * WG_SIZE) + tid] = acc[r]; }
+    memoryBarrierShared();
+    barrier();
+    // the 8 threads of a row, then the SPLIT_S groups
+    split_add(pc < 4u, tid, 4u);
+    memoryBarrierShared();
+    barrier();
+    split_add(pc < 2u, tid, 2u);
+    memoryBarrierShared();
+    barrier();
+    split_add(pc < 1u, tid, 1u);
+    memoryBarrierShared();
+    barrier();
+#if SPLIT_S == 4
+    split_add(pc == 0u && wv < 2u, tid, 256u);
+    memoryBarrierShared();
+    barrier();
+#endif
+    split_add(pc == 0u && wv < 1u, tid, 128u);
+    memoryBarrierShared();
+    barrier();
+    if (wg_ok && tid < 128u && pc == 0u) {
+        uint dst_base = offset_dst + dst3_idx * (m * n * batches2) + dst2_idx * (m * n) + col0 * m;
+        for (int r = 0; r < SPLIT_M; r++) {
+            uint rw = row + 16u * uint(r);
+            if (rw < m) {
+#if defined(ADD_BIAS)
+                STORE_F32(dst, dst_base + rw, split_part[uint(r * WG_SIZE) + tid] + LOAD_F32(bias, offset_bias + rw));
+#else
+                STORE_F32(dst, dst_base + rw, split_part[uint(r * WG_SIZE) + tid]);
+#endif
+            }
+        }
+    }
+}
+#else   // SPLIT_S: the kernel above ends here
     float acc[MAX_COLS];
     for (uint c = 0u; c < uint(MAX_COLS); c++) {
         acc[c] = 0.0;
@@ -1021,3 +1180,4 @@ void main() {
     }
 #endif
 }
+#endif   // SPLIT_S
