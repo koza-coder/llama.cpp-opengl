@@ -356,6 +356,7 @@ struct gl_device_ctx {
     uint32_t tile_m         = 64;  // rows of dst per tiled-matmul workgroup (TILE_M in mul_mat_tiled.comp): 64, or 128 on AMD (exp343b: +3..11% pp on the R9700; Intel iGPU is faster at 64)
     uint32_t tiled_ksplit   = 0;   // tiles of k per tiled-matmul dispatch (1, 2, 4 or 8); 0 = one dispatch, loop in the shader
     uint32_t max_tpr        = GGML_GL_MAX_TPR;
+    bool     mv_split       = false;   // exp1549: split kernel for one column of Q4_K, Q4_0, Q5_K, Q6_K; on for Moore Threads, GGML_OPENGL_MV_SPLIT=0/1
     uint32_t mv_cols        = GGML_GL_MV_COLS_DEFAULT;   // columns per mat-vec dispatch (4 or 8); GGML_OPENGL_MV_COLS (exp351)
     bool     no_fuse        = false;   // GGML_OPENGL_NO_FUSE: every node on its own
 
@@ -2943,6 +2944,7 @@ static void ggml_opengl_mul_mat(gl_device_ctx & dev, ggml_tensor * src0, ggml_te
     if (mv_step == 8) {
         defines.push_back("MAX_COLS=8");
     }
+    bool split = false;
     // single column, F32 src1 read as vec4s: needs 16-byte aligned columns (Q4_0 / Q8_0 / Q4_K / Q5_K / Q6_K src0 only)
     // exp355: 2..15 columns of Q4_0 / Q8_0 take the same word-window kernel with MAX_COLS = 4 accumulators
     const bool one_col_type = dst->ne[1] == 1 && (src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q8_0 ||
@@ -2953,7 +2955,14 @@ static void ggml_opengl_mul_mat(gl_device_ctx & dev, ggml_tensor * src0, ggml_te
         const gl_binding b1a = ggml_opengl_bind_tensor(dev, src1);
         if (b1a.offset % 16 == 0 && b1a.elem_offset % 4 == 0) {
             defines.push_back("ONE_COL");
+            split = dev.mv_split && one_col_type && src0->type != GGML_TYPE_Q8_0;
         }
+    }
+    // exp1549 (DX12 exp1536): the blocks of a row split over split_s groups of 128 threads, split_m rows per thread that share the src1 values
+    const uint32_t split_m = dst->ne[0] <= 2048 ? 1 : 2;
+    if (split) {
+        defines.push_back(dst->ne[0] <= 2048 ? "SPLIT_S=4" : "SPLIT_S=2");
+        defines.push_back("SPLIT_M=" + std::to_string(split_m));
     }
     gl_pipeline & pipeline = ggml_opengl_get_pipeline(dev, "mul_mat_vec", glsl_mul_mat_vec, defines);
 
@@ -2977,7 +2986,7 @@ static void ggml_opengl_mul_mat(gl_device_ctx & dev, ggml_tensor * src0, ggml_te
         params.push_back(bb.elem_offset);
     }
     const size_t   col0_idx = 10;
-    const uint32_t total_wg = CEIL_DIV((uint32_t) dst->ne[0], GGML_GL_WG_SIZE / tpr) * (uint32_t) (dst->ne[2] * dst->ne[3]);
+    const uint32_t total_wg = CEIL_DIV((uint32_t) dst->ne[0], split ? 16 * split_m : GGML_GL_WG_SIZE / tpr) * (uint32_t) (dst->ne[2] * dst->ne[3]);
     // columns are processed mv_step (4 or 8, MAX_COLS in mul_mat_vec.comp) at a time; every chunk re-reads src0
     for (uint32_t col0 = 0; col0 < (uint32_t) dst->ne[1]; col0 += mv_step) {
         params[col0_idx] = col0;
@@ -4673,6 +4682,10 @@ static bool ggml_opengl_init_device(gl_device_ctx & dev, ggml_backend_dev_t ggml
     // as one dispatch per 4 tiles there (exp91); mul_mat_id stays on the mat-vec kernel
     if (dev.desc.find("Moore Threads") != std::string::npos) {
         dev.tiled_ksplit = 4;
+        dev.mv_split     = true;
+    }
+    if (const char * env = ggml_opengl_getenv("MV_SPLIT")) {
+        dev.mv_split = atoi(env) != 0;
     }
     if (dev.desc.find("AMD") != std::string::npos || dev.desc.find("Radeon") != std::string::npos) {
         dev.tile_m = 128;
