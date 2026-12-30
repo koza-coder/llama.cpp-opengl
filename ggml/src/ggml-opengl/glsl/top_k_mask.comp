@@ -1,0 +1,149 @@
+#include "common.glsl"
+
+// Port of the D3D11 top_k_mask.hlsl.
+
+// TOP_K_MASK (exp1385): the sparse-attention mask of the indexer models (Qwen4, DeepSeek-V4), as upstream
+// ggml_top_k_mask / CUDA top-k-mask.cu: dst row = -inf everywhere except the cells of the live picks
+// (top_k entry p: its block of cells blocks[., p], or the cell p itself without blocks) and the extra cells,
+// where it copies the mask. A pick is live when it is in range and its score (if any) is not -inf.
+// One workgroup per dst row: fill the row with -inf, barrier, then one thread per pick / extra cell copies cells.
+// A cell kept twice gets the same value, so the copies need no ordering. f16 cells are written with atomics on
+// the 32-bit word (two cells share one, also across a row boundary when n_kv is odd); the fill uses whole words
+// when the row is word aligned (ALIGNED).
+// defines: F16 (else f32), ALIGNED (f16 only), HAS_SCORE, HAS_BLOCKS, HAS_EXTRA. All offsets and strides in elements
+// of the tensor's own type.
+
+layout(std430, binding = 0) buffer Buf0 { uint mask_b[]; };
+layout(std430, binding = 1) buffer Buf1 { uint topk_b[]; };
+layout(std430, binding = 2) buffer Buf2 { uint score_b[]; };   // bound to the mask when unused
+layout(std430, binding = 3) buffer Buf3 { uint blocks_b[]; };   // bound to the mask when unused
+layout(std430, binding = 4) buffer Buf4 { uint extra_b[]; };   // bound to the mask when unused
+layout(std430, binding = 5) coherent buffer Buf5 { uint dst[]; };
+
+layout(std140, binding = 0) uniform Params {
+    uint offset_mask;
+    uint offset_topk;
+    uint offset_score;
+    uint offset_blocks;
+    uint offset_extra;
+    uint offset_dst;
+    uint n_kv;
+    uint ne1;
+    uint ne2;
+    uint m1;
+    uint m2;
+    uint m3;
+    uint n_top;
+    uint n_pick;
+    uint n_blk;
+    uint n_extra;
+    uint sm1;
+    uint sm2;
+    uint sm3;
+    uint sd1;
+    uint sd2;
+    uint sd3;
+    uint sk0;
+    uint sk1;
+    uint sk2;
+    uint sk3;
+    uint ss0;
+    uint ss1;
+    uint ss2;
+    uint ss3;
+    uint sb0;
+    uint sb1;
+    uint se0;
+    uint se1;
+    uint se2;
+    uint se3;
+    uint nwg_x;
+};
+
+#if defined(F16)
+#define NINF_BITS 0xFC00u
+uint ld_cell(uint i) {
+    return (mask_b[i >> 1] >> ((i & 1u) * 16u)) & 0xFFFFu;
+}
+void st_cell(uint i, uint v) {
+    uint sh = (i & 1u) * 16u;
+    atomicAnd(dst[i >> 1], ~(0xFFFFu << sh));
+    atomicOr(dst[i >> 1], v << sh);
+}
+#else
+#define NINF_BITS 0xFF800000u
+uint ld_cell(uint i) {
+    return mask_b[i];
+}
+void st_cell(uint i, uint v) {
+    dst[i] = v;
+}
+#endif
+
+layout(local_size_x = WG_SIZE) in;
+
+void main() {
+    uvec3 gtid = gl_LocalInvocationID;
+    uvec3 gid  = gl_WorkGroupID;
+    uint ir = gid.x + nwg_x * gid.y;
+    uint i1 = ir % ne1;
+    uint i2 = (ir / ne1) % ne2;
+    uint i3 = ir / (ne1 * ne2);
+    uint tid = gtid.x;
+
+    uint mrow = offset_mask + (i1 % m1) * sm1 + (i2 % m2) * sm2 + (i3 % m3) * sm3;
+    uint drow = offset_dst + i1 * sd1 + i2 * sd2 + i3 * sd3;
+    uint krow = offset_topk + i1 * sk1 + i2 * sk2 + i3 * sk3;
+
+    // fill the row with -inf
+#if defined(F16) && defined(ALIGNED)
+    for (uint w = tid; w < n_kv / 2; w += uint(WG_SIZE)) {
+        dst[(drow >> 1) + w] = 0xFC00FC00u;
+    }
+#elif defined(F16)
+    for (uint e = tid; e < n_kv; e += uint(WG_SIZE)) {
+        st_cell(drow + e, NINF_BITS);
+    }
+#else
+    for (uint e = tid; e < n_kv; e += uint(WG_SIZE)) {
+        dst[drow + e] = NINF_BITS;
+    }
+#endif
+    memoryBarrierBuffer();
+    barrier();
+
+    for (uint i = tid; i < n_top + n_extra; i += uint(WG_SIZE)) {
+        if (i >= n_top) {
+#if defined(HAS_EXTRA)
+            int c = int(extra_b[offset_extra + (i - n_top) * se0 + i1 * se1 + i2 * se2 + i3 * se3]);
+            if (c >= 0 && uint(c) < n_kv) {
+                st_cell(drow + uint(c), ld_cell(mrow + uint(c)));
+            }
+#endif
+            continue;
+        }
+        int p = int(topk_b[krow + i * sk0]);
+        if (p < 0 || uint(p) >= n_pick) {
+            continue;
+        }
+#if defined(HAS_SCORE)
+        // not above -inf: -inf itself or a nan (compared as bits, compilers may fold float tests against inf)
+        uint sbits = score_b[offset_score + uint(p) * ss0 + i1 * ss1 + i2 * ss2 + i3 * ss3];
+        if (sbits == 0xFF800000u || (sbits & 0x7FFFFFFFu) > 0x7F800000u) {
+            continue;
+        }
+#endif
+#if defined(HAS_BLOCKS)
+        for (uint k = 0u; k < n_blk; k++) {
+            int c = int(blocks_b[offset_blocks + k * sb0 + uint(p) * sb1]);
+            if (c >= 0 && uint(c) < n_kv) {
+                st_cell(drow + uint(c), ld_cell(mrow + uint(c)));
+            }
+        }
+#else
+        if (uint(p) < n_kv) {
+            st_cell(drow + uint(p), ld_cell(mrow + uint(p)));
+        }
+#endif
+    }
+}
