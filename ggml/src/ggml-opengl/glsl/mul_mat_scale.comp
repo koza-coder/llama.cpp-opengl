@@ -1,0 +1,65 @@
+#include "common.glsl"
+
+// dst *= scale: the weight scale of a MUL_MAT (one value, or one per output row, broadcast like ggml_mul) or, with MMID,
+// of a MUL_MAT_ID (one value, one per expert, or one per output row and expert; the expert comes from ids)
+
+layout(local_size_x = WG_SIZE) in;
+
+layout(std430, binding = 0) buffer Dst   { uint dst[]; };
+layout(std430, binding = 1) buffer Scale { uint scale[]; };
+#ifdef MMID
+layout(std430, binding = 2) buffer Ids   { uint ids[]; };
+#endif
+
+layout(std140, binding = 0) uniform Params {
+    uint offset_dst;
+    uint offset_scale;
+    uint offset_ids;
+
+    uint ne;
+    uint ne0;
+    uint ne1;
+    uint ne2;
+    uint stride_dst1;
+    uint stride_dst2;
+    uint stride_dst3;
+
+    uint s_ne0;      // MMID: 1 = one value per output row and expert
+    uint s_ne1;
+    uint s_ne2;
+    uint s_ne3;
+    uint stride_s0;
+    uint stride_s1;  // MMID: step from one expert to the next, 0 = one value for all
+    uint stride_s2;
+    uint stride_s3;
+
+    uint stride_ids0;
+    uint stride_ids1;
+
+    uint nwg_x;
+};
+
+void main() {
+    uint i = flat_index(gl_GlobalInvocationID, nwg_x);
+    if (i >= ne) {
+        return;
+    }
+    uint i0 = i % ne0;
+    i /= ne0;
+    uint i1 = i % ne1;
+    i /= ne1;
+    uint i2 = i % ne2;
+    uint i3 = i / ne2;
+
+#ifdef MMID
+    int expert = LOAD_I32(ids, offset_ids + i1 * stride_ids0 + i2 * stride_ids1);
+    if (expert < 0) {
+        return;   // the product left zeros here
+    }
+    uint is = uint(expert) * stride_s1 + (s_ne0 != 0u ? i0 * stride_s0 : 0u);
+#else
+    uint is = (i0 % s_ne0) * stride_s0 + (i1 % s_ne1) * stride_s1 + (i2 % s_ne2) * stride_s2 + (i3 % s_ne3) * stride_s3;
+#endif
+    uint id = offset_dst + i3 * stride_dst3 + i2 * stride_dst2 + i1 * stride_dst1 + i0;
+    STORE_F32(dst, id, LOAD_F32(dst, id) * LOAD_F32(scale, offset_scale + is));
+}

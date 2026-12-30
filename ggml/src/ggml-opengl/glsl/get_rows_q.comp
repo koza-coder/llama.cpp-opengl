@@ -342,6 +342,39 @@ void main() {
             }
         }
     }
+#elif defined(SRC0_PTQ1_0)
+    // exp1639: block of 128 (28 bytes): qs[24] (5 digits per byte), qh[2] (4 digits per byte), f16 d. Element of digit n:
+    // qs byte m < 16: n*16 + m; qs byte 16 + m: 80 + n*8 + m; qh byte h: 120 + n*2 + h. Digit = ((byte * 3^n) & 255) * 3 >> 8, minus 1.
+    // 6 units per block, one per word of qs; units 0 and 1 take one byte of qh each
+    for (uint sb = lane; sb < (k / 128u) * 6u; sb += uint(TPR)) {
+        uint blk  = sb / 6u;
+        uint w    = sb % 6u;
+        uint base = (src0_base + blk) * 28u;
+        uint tail, q;
+        LOAD_U32_UNALIGNED(src0, base + 24u, tail);
+        LOAD_U32_UNALIGNED(src0, base + 4u * w, q);
+        float d   = f16_to_f32(tail >> 16);
+        uint e0   = blk * 128u + (w < 4u ? 4u * w : 80u + 4u * (w - 4u));
+        uint step_e = w < 4u ? 16u : 8u;
+        uint x0 = q & 0x00FF00FFu, x1 = (q >> 8) & 0x00FF00FFu;
+        for (uint n = 0u; n < 5u; n++) {
+            uint y0 = x0 * 3u, y1 = x1 * 3u;
+            ACC((float((y0 >> 8) & 3u) - 1.0) * d, e0 + n * step_e);
+            ACC((float((y1 >> 8) & 3u) - 1.0) * d, e0 + n * step_e + 1u);
+            ACC((float((y0 >> 24) & 3u) - 1.0) * d, e0 + n * step_e + 2u);
+            ACC((float((y1 >> 24) & 3u) - 1.0) * d, e0 + n * step_e + 3u);
+            x0 = y0 & 0x00FF00FFu;
+            x1 = y1 & 0x00FF00FFu;
+        }
+        if (w < 2u) {
+            uint x = BYTE_OF(tail, w);
+            for (uint n = 0u; n < 4u; n++) {
+                uint y = x * 3u;
+                ACC((float(y >> 8) - 1.0) * d, blk * 128u + 120u + n * 2u + w);
+                x = y & 0xFFu;
+            }
+        }
+    }
 #elif defined(SRC0_TQ1_0)
     // block of 256 (54 bytes): qs[48] (5 digits per byte), qh[4] (4 digits per byte), f16 d.
     // 14 units per block: t 0-4 = digit n of qs bytes 0-31 (values n*32 + m); t 5-9 = digit n of qs bytes 32-47
