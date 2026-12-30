@@ -18,15 +18,20 @@
 #ifndef TILE_M
 #define TILE_M 64
 #endif
-#define TILE_N 32
+#ifndef TILE_N
+#define TILE_N 32    // 64: exp1570, the weights are unpacked once for twice as many columns
+#endif
 #define TILE_K 32
 
-// 256 threads as a 16 x 16 grid; each thread owns 4 rows and 2 columns of the output tile
+// 256 threads as a 16 x 16 grid; each thread owns TILE_M / 16 rows and TILE_N / 16 columns of the output tile
 #define TH_X 16
 #define TH_Y 16
 #define REG_M (TILE_M / TH_Y)
 #define REG_N (TILE_N / TH_X)
 #define NTHREADS (TH_X * TH_Y)
+// staging of src1: B_THREADS threads per column, B_VALS values each
+#define B_THREADS (NTHREADS / TILE_N)
+#define B_VALS    (TILE_K / B_THREADS)
 
 // GLSL 4.30 takes only a literal here, not an expression
 #if NTHREADS != 256
@@ -516,6 +521,33 @@ void load_a_row(uint row_base, uint k0, uint col) {
             }
         }
     }
+#elif defined(SRC0_PTQ1_0)
+    // exp1639: block of 128 (28 bytes): qs[24] (5 digits per byte), qh[2] (4 digits per byte), f16 d. Element of digit n:
+    // qs byte m < 16: n*16 + m; qs byte 16 + m: 80 + n*8 + m; qh byte h: 120 + n*2 + h. Digit = ((byte * 3^n) & 255) * 3 >> 8, minus 1.
+    {
+        const uint POW3_TQ1[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+        uint e0   = k0 % 128u;
+        uint base = (row_base + k0 / 128u) * 28u;
+        uint tail;
+        LOAD_U32_UNALIGNED(src0, base + 24u, tail);
+        float d = f16_to_f32(tail >> 16);
+        for (uint i = 0u; i < 32u; i += 4u) {
+            uint e = e0 + i;
+            if (e < 120u) {
+                uint n  = e < 80u ? e / 16u : (e - 80u) / 8u;
+                uint bi = e < 80u ? e % 16u : 16u + (e - 80u) % 8u;
+                uint q;
+                LOAD_U32_UNALIGNED(src0, base + bi, q);
+                for (uint b = 0u; b < 4u; b++) {
+                    Atile[i + b][col] = (float((((BYTE_OF(q, b) * POW3_TQ1[n]) & 0xFFu) * 3u) >> 8) - 1.0) * d;
+                }
+            } else {
+                for (uint b = 0u; b < 4u; b++) {
+                    Atile[i + b][col] = (float((((BYTE_OF(tail, b & 1u) * POW3_TQ1[(e - 120u + b) / 2u]) & 0xFFu) * 3u) >> 8) - 1.0) * d;
+                }
+            }
+        }
+    }
 #elif defined(SRC0_TQ1_0)
     // block of 256 (54 bytes): qs[48] (5 digits per byte), qh[4] (4 digits per byte), f16 d. Element e of the block:
     // e < 160: digit e / 32 of qs byte e % 32; e < 240: digit (e - 160) / 16 of qs byte 32 + (e - 160) % 16;
@@ -717,7 +749,7 @@ void load_a_row(uint row_base, uint k0, uint col) {
 #endif
 }
 
-#if defined(SRC0_F32) || defined(SRC0_F16) || defined(SRC0_Q8_0) || defined(SRC0_Q4_0) || defined(SRC0_Q4_K) || defined(SRC0_Q6_K)
+#if defined(SRC0_F32) || defined(SRC0_F16) || defined(SRC0_Q8_0) || defined(SRC0_Q4_0) || defined(SRC0_Q4_K) || defined(SRC0_Q6_K) || defined(Q5K_STAGE) || defined(Q3K_STAGE)
 // A_STAGE4: all 256 threads stage the A tile, NTHREADS / TILE_M threads per src0 row, 8 values each (instead of
 // TILE_M threads doing a whole row alone while the others wait at the barrier)
 #define A_STAGE4
@@ -785,11 +817,19 @@ void load_a_part(uint row_base, uint k0, uint p, out float v[8]) {
         v[b]      = (float(byte_v & 0xFu) - 8.0) * d;
         v[4u + b] = (float(byte_v >> 4) - 8.0) * d;
     }
-#elif defined(SRC0_Q4_K)
+#elif defined(SRC0_Q4_K) || defined(SRC0_Q5_K)
     // same sub-block decode as load_a_row; part p covers elements p*8..p*8+7, i.e. 4-byte groups 2p and 2p+1
+    // Q5_K: 32 bytes qh (bit 4 of the values) between the header and the nibbles
+#if defined(SRC0_Q5_K)
+#define Q45_BLOCK 176u
+#define Q45_QS    48u
+#else
+#define Q45_BLOCK 144u
+#define Q45_QS    16u
+#endif
     uint blk  = k0 / 256u;
     uint sb   = (k0 % 256u) / 32u;
-    uint base = (row_base + blk) * 144u;
+    uint base = (row_base + blk) * Q45_BLOCK;
     uint w;
     LOAD_U32_UNALIGNED(src0, base, w);
     float d    = f16_to_f32(w);
@@ -809,12 +849,42 @@ void load_a_part(uint row_base, uint k0, uint p, out float v[8]) {
     float dl    = d * float(sc);
     float ml    = dmin * float(mn);
     uint  shift = (sb & 1u) * 4u;
-    uint  qbase = base + 16u + 32u * (sb / 2u) + 8u * p;
+    uint  qbase = base + Q45_QS + 32u * (sb / 2u) + 8u * p;
     for (uint j = 0u; j < 2u; j++) {
         uint q;
         LOAD_U32_UNALIGNED(src0, qbase + 4u * j, q);
+#if defined(SRC0_Q5_K)
+        uint qh;
+        LOAD_U32_UNALIGNED(src0, base + 16u + 8u * p + 4u * j, qh);
+#endif
         for (uint b = 0u; b < 4u; b++) {
+#if defined(SRC0_Q5_K)
+            uint q5 = ((BYTE_OF(q, b) >> shift) & 0xFu) | (((BYTE_OF(qh, b) >> sb) & 1u) << 4);
+            v[j * 4u + b] = dl * float(q5) - ml;
+#else
             v[j * 4u + b] = dl * float((BYTE_OF(q, b) >> shift) & 0xFu) - ml;
+#endif
+        }
+    }
+#elif defined(SRC0_Q3_K)
+    // layout: load_a_row; parts 0 and 1 (values 0..15) use scale 2 sb, parts 2 and 3 scale 2 sb + 1
+    uint blk  = k0 / 256u;
+    uint sb   = (k0 % 256u) / 32u;
+    uint base = (row_base + blk) * 110u;
+    uint i    = 2u * sb + p / 2u;
+    uint dbits, lo, hi;
+    LOAD_U16_UNALIGNED(src0, base + 108u, dbits);
+    LOAD_U32_UNALIGNED(src0, base + 96u + i % 8u, lo);
+    LOAD_U32_UNALIGNED(src0, base + 104u + i % 4u, hi);
+    float dl    = f16_to_f32(dbits) * float(int(((lo >> (4u * (i / 8u))) & 0xFu) | (((hi >> (2u * (i / 4u))) & 3u) << 4)) - 32);
+    uint  shift = (sb % 4u) * 2u;
+    for (uint j = 0u; j < 2u; j++) {
+        uint q, hm;
+        LOAD_U32_UNALIGNED(src0, base + 32u + 32u * (sb / 4u) + 8u * p + 4u * j, q);
+        LOAD_U32_UNALIGNED(src0, base + 8u * p + 4u * j, hm);
+        for (uint b = 0u; b < 4u; b++) {
+            int q3 = int(((BYTE_OF(q, b) >> shift) & 3u) | (((BYTE_OF(hm, b) >> sb) & 1u) << 2)) - 4;
+            v[j * 4u + b] = dl * float(q3);
         }
     }
 #elif defined(SRC0_Q6_K)
@@ -882,8 +952,8 @@ void k_step(uint kt, uint tid, uint tx, uint ty, uint row0, uint a_batch, bool b
         }
     }
 #endif
-    for (uint i = 0u; i < 4u; i++) {
-        uint ki = b_part * 4u + i;
+    for (uint i = 0u; i < uint(B_VALS); i++) {
+        uint ki = b_part * uint(B_VALS) + i;
 #if defined(K_TAIL)
         Btile[ki][b_col] = (b_ok && kt + ki < k) ? load_src1(b_base + kt + ki) : 0.0;
 #else
@@ -920,9 +990,9 @@ void main() {
 
     uint tiles_m = (m + uint(TILE_M) - 1u) / uint(TILE_M);
     // staging: threads 0..TILE_M-1 take one src0 row each; all threads share the src1 tile,
-    // 8 threads per column, 4 values each
-    uint b_col  = tid / 8u;
-    uint b_part = tid % 8u;
+    // B_THREADS threads per column, B_VALS values each
+    uint b_col  = tid / uint(B_THREADS);
+    uint b_part = tid % uint(B_THREADS);
 
 #if defined(MMID)
     // one tile of the table from mul_mat_id_prep.comp: one expert, up to TILE_N of its (token, slot) pairs as the

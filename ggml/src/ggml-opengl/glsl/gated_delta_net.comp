@@ -18,6 +18,14 @@ layout(std430, binding = 3) buffer G   { uint g_buf[]; };
 layout(std430, binding = 4) buffer B   { uint b_buf[]; };
 layout(std430, binding = 5) buffer S   { uint s_buf[]; };
 layout(std430, binding = 6) buffer Dst { uint dst[]; };
+// REPLAY (exp1623): the first n_rep[seq] of n_pend pending words (pk, pv, pgb: gates, then betas) run before the new ones, without an
+// output; with keep the state output is the state after them
+#if defined(REPLAY)
+layout(std430, binding = 7)  buffer PK   { uint pk_buf[]; };
+layout(std430, binding = 8)  buffer PV   { uint pv_buf[]; };
+layout(std430, binding = 9)  buffer PGB  { uint pgb_buf[]; };
+layout(std430, binding = 10) buffer NREP { uint nrep_buf[]; };
+#endif
 
 layout(std140, binding = 0) uniform Params {
     uint offset_q;
@@ -56,6 +64,23 @@ layout(std140, binding = 0) uniform Params {
     float scale;
     uint offset_st;          // dst state area
     uint st_slot_stride;
+#if defined(REPLAY)
+    uint offset_pk;
+    uint offset_pv;
+    uint offset_pgb;
+    uint offset_nrep;
+    uint stride_pk1;
+    uint stride_pk2;
+    uint stride_pk3;
+    uint stride_pv1;
+    uint stride_pv2;
+    uint stride_pv3;
+    uint stride_pg1;
+    uint stride_pg2;
+    uint stride_pg3;
+    uint n_pend;
+    uint keep;
+#endif
 
     uint nwg_x;
 };
@@ -98,6 +123,27 @@ void main() {
 
     float row = act ? LOAD_F32(s_buf, offset_s + iv3 * state_seq_stride + iv1 * S_V * S_V + j * S_V + a) : 0.0;
 
+#if defined(REPLAY)
+    // one row per workgroup, so all its threads run the same number of steps
+    const uint n_run = min(nrep_buf[offset_nrep + iv3], n_pend);
+    for (uint tp = 0; tp < n_run; tp++) {
+        const uint pg_base = offset_pgb + iv3 * stride_pg3 + iv1 * stride_pg1;
+#if defined(KDA)
+        row *= act ? exp(LOAD_F32(pgb_buf, pg_base + tp * stride_pg2 + a)) : 1.0;
+#else
+        row *= exp(LOAD_F32(pgb_buf, pg_base + tp * stride_pg2));
+#endif
+        const float pkk   = act ? LOAD_F32(pk_buf, offset_pk + iv3 * stride_pk3 + tp * stride_pk2 + ik1 * stride_pk1 + a) : 0.0;
+        const float psum  = wg_sum(row * pkk);
+        const float pv    = LOAD_F32(pv_buf, offset_pv + iv3 * stride_pv3 + tp * stride_pv2 + iv1 * stride_pv1 + j);
+        const float pbeta = LOAD_F32(pgb_buf, pg_base + (n_pend + tp) * stride_pg2);
+        row += (pv - psum) * pbeta * pkk;
+    }
+    if (keep != 0u && act) {
+        STORE_F32(dst, offset_st + state_row + a, row);
+    }
+#endif
+
     for (uint t = 0; t < n_tokens; t++) {
         const uint q_base = offset_q + iq3 * stride_q3 + t * stride_q2 + iq1 * stride_q1;
         const uint k_base = offset_k + ik3 * stride_k3 + t * stride_k2 + ik1 * stride_k1;
@@ -129,7 +175,11 @@ void main() {
         }
     }
 
+#if defined(REPLAY)
+    if (keep == 0u && act) {
+#else
     if (n_snap == 1u && act) {
+#endif
         STORE_F32(dst, offset_st + state_row + a, row);
     }
 }

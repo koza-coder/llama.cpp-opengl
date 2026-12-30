@@ -99,6 +99,7 @@ enum : GLenum {
     E_COPY_WRITE_BUFFER                    = 0x8F37,
     E_SHADER_STORAGE_BARRIER_BIT           = 0x2000,
     E_ALL_BARRIER_BITS                     = 0xFFFFFFFF,
+    E_MAX_COMPUTE_SHADER_STORAGE_BLOCKS    = 0x90DB,
     E_MAX_SHADER_STORAGE_BLOCK_SIZE        = 0x90DE,
     E_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT = 0x90DF,
     E_UNIFORM_BUFFER_OFFSET_ALIGNMENT      = 0x8A34,
@@ -124,7 +125,9 @@ enum : GLenum {
     E_GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX = 0x9049,
     E_TIME_ELAPSED                         = 0x88BF,
     E_QUERY_RESULT                         = 0x8866,
+    E_MAP_READ_BIT                         = 0x0001,
     E_MAP_WRITE_BIT                        = 0x0002,
+    E_CLIENT_STORAGE_BIT                   = 0x0200,
     E_MAP_PERSISTENT_BIT                   = 0x0040,
     E_MAP_COHERENT_BIT                     = 0x0080,
     E_SYNC_GPU_COMMANDS_COMPLETE           = 0x9117,
@@ -354,6 +357,10 @@ struct gl_device_ctx {
     uint32_t tiled_type_cols[GGML_TYPE_COUNT] = {};   // exp364: dense tiled gate per weight type (device x type table in ggml_opengl_init_tiled_gates); 0 = tiled_min_cols
     bool     mv_multi       = GGML_GL_MV_MULTI_DEFAULT != 0;   // exp355, env GGML_OPENGL_MV_MULTI
     uint32_t tile_m         = 64;  // rows of dst per tiled-matmul workgroup (TILE_M in mul_mat_tiled.comp): 64, or 128 on AMD (exp343b: +3..11% pp on the R9700; Intel iGPU is faster at 64)
+    uint32_t tile_n         = 32;  // exp1570: columns of dst per dense tiled-matmul workgroup (TILE_N): 32 or 64; mul_mat_id always uses 32
+    bool     q5k_stage      = false;   // exp1607: Q5_K weights of the dense tiled matmul unpacked by all threads; GGML_OPENGL_Q5K_STAGE=1
+    int32_t  max_ssbo       = 8;       // exp1623: buffers one compute shader may bind
+    bool     q3k_stage      = false;   // exp1620: the same for Q3_K; GGML_OPENGL_Q3K_STAGE=1
     uint32_t tiled_ksplit   = 0;   // tiles of k per tiled-matmul dispatch (1, 2, 4 or 8); 0 = one dispatch, loop in the shader
     uint32_t max_tpr        = GGML_GL_MAX_TPR;
     bool     mv_split       = false;   // exp1549: split kernel for one column of Q4_K, Q4_0, Q5_K, Q6_K; on for Moore Threads, GGML_OPENGL_MV_SPLIT=0/1
@@ -364,6 +371,19 @@ struct gl_device_ctx {
     // GL 4.4 buffer storage: the parameter buffer stays mapped (persistent, coherent) and is written with memcpy;
     // one fence per quarter of the ring keeps a slot from being rewritten while the GPU may still read it
     uint8_t *              ubo_map = nullptr;
+    // exp1632: what the host read after the graph with this key; copied into tail_buf (mapped) behind the next graph with the same key
+    struct host_read {
+        GLuint buf;
+        size_t off, size, dst;   // dst = place in tail_buf
+        bool   used;
+    };
+    std::unordered_map<uint64_t, std::vector<host_read>> graph_reads;
+    std::vector<host_read> tail_reads;             // the copies in tail_buf
+    GLuint    tail_buf   = 0;
+    uint8_t * tail_map   = nullptr;                // null = no such buffer, every read on its own
+    gl_sync_t tail_fence = nullptr;                // null = the copies are done
+    uint64_t  graph_key  = 0;                      // the last computed graph, 0 = none
+    bool      tail_valid = false;                  // nothing was written since that graph
     gl_sync_t              ubo_fence[4] = {};
     // last program and SSBO bindings set by a dispatch, so repeats are skipped; forgotten at graph start and
     // whenever a buffer is deleted (a new buffer can get the deleted one's name)
@@ -409,6 +429,7 @@ struct gl_device_ctx {
     double   t_graph_us     = 0;
     uint64_t n_set_tensor   = 0;
     uint64_t n_get_tensor   = 0;
+    uint64_t n_tail_hit     = 0;
     uint64_t bytes_set      = 0;
     uint64_t bytes_get      = 0;
     double   t_set_us       = 0;
@@ -1015,6 +1036,7 @@ static std::string ggml_opengl_type_define(ggml_type type, const char * prefix) 
         case GGML_TYPE_MXFP4: s += "_MXFP4"; break;
         case GGML_TYPE_NVFP4: s += "_NVFP4"; break;
         case GGML_TYPE_TQ1_0: s += "_TQ1_0"; break;
+        case GGML_TYPE_PTQ1_0: s += "_PTQ1_0"; break;
         case GGML_TYPE_TQ2_0: s += "_TQ2_0"; break;
         case GGML_TYPE_Q1_0: s += "_Q1_0"; break;
         case GGML_TYPE_Q2_0: s += "_Q2_0"; break;
@@ -1051,7 +1073,7 @@ static bool ggml_opengl_get_rows_quant_type(ggml_type t) {
     switch (t) {
         case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
-        case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_TQ2_0: case GGML_TYPE_TQ1_0:
+        case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_TQ2_0: case GGML_TYPE_TQ1_0: case GGML_TYPE_PTQ1_0:
         case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS: case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ2_S:
         case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ1_S:
         case GGML_TYPE_IQ1_M: case GGML_TYPE_MXFP4: case GGML_TYPE_Q1_0: case GGML_TYPE_Q2_0:
@@ -1477,6 +1499,60 @@ static void ggml_opengl_cumsum(gl_device_ctx & dev, ggml_tensor * src, ggml_tens
 }
 
 // TRI: keep one triangle of each matrix, zero the rest
+// exp1385: TOP_K_MASK, one workgroup per dst row (see glsl/top_k_mask.comp)
+static void ggml_opengl_top_k_mask(gl_device_ctx & dev, ggml_tensor * dst) {
+    ggml_tensor * mask   = dst->src[0];
+    ggml_tensor * top_k  = dst->src[1];
+    ggml_tensor * score  = dst->src[2];
+    ggml_tensor * blocks = dst->src[3];
+    ggml_tensor * extra  = dst->src[4];
+
+    const bool     f16  = dst->type == GGML_TYPE_F16;
+    const uint32_t n_kv = (uint32_t) mask->ne[0];
+    const uint32_t ts   = (uint32_t) ggml_type_size(dst->type);
+    const gl_binding bd = ggml_opengl_bind_tensor(dev, dst);
+
+    std::vector<std::string> defines;
+    if (f16) {
+        defines.push_back("F16");
+        // whole-word fill when every dst row starts on a 4-byte boundary and holds whole words
+        if (n_kv % 2 == 0 && bd.elem_offset % 2 == 0 && (dst->nb[1] % 4) == 0 && (dst->nb[2] % 4) == 0 && (dst->nb[3] % 4) == 0) {
+            defines.push_back("ALIGNED");
+        }
+    }
+    if (score) {
+        defines.push_back("HAS_SCORE");
+    }
+    if (blocks) {
+        defines.push_back("HAS_BLOCKS");
+    }
+    if (extra) {
+        defines.push_back("HAS_EXTRA");
+    }
+    gl_pipeline & pipeline = ggml_opengl_get_pipeline(dev, "top_k_mask", glsl_top_k_mask, defines);
+
+    const gl_binding bm  = ggml_opengl_bind_tensor(dev, mask);
+    const gl_binding bk  = ggml_opengl_bind_tensor(dev, top_k);
+    const gl_binding bs  = score  ? ggml_opengl_bind_tensor(dev, score)  : bm;
+    const gl_binding bb  = blocks ? ggml_opengl_bind_tensor(dev, blocks) : bm;
+    const gl_binding be  = extra  ? ggml_opengl_bind_tensor(dev, extra)  : bm;
+    auto el = [](const ggml_tensor * t, int d) { return (uint32_t) (t->nb[d] / ggml_type_size(t->type)); };
+    const uint32_t n_pick = (uint32_t) (blocks ? blocks->ne[1] : score ? score->ne[0] : mask->ne[0]);
+    const std::vector<uint32_t> params = {
+        bm.elem_offset, bk.elem_offset, bs.elem_offset, bb.elem_offset, be.elem_offset, bd.elem_offset,
+        n_kv, (uint32_t) dst->ne[1], (uint32_t) dst->ne[2],
+        (uint32_t) mask->ne[1], (uint32_t) mask->ne[2], (uint32_t) mask->ne[3],
+        (uint32_t) top_k->ne[0], n_pick, (uint32_t) (blocks ? blocks->ne[0] : 1), (uint32_t) (extra ? extra->ne[0] : 0),
+        el(mask, 1), el(mask, 2), el(mask, 3),
+        (uint32_t) (dst->nb[1] / ts), (uint32_t) (dst->nb[2] / ts), (uint32_t) (dst->nb[3] / ts),
+        el(top_k, 0), el(top_k, 1), el(top_k, 2), el(top_k, 3),
+        score ? el(score, 0) : 0u, score ? el(score, 1) : 0u, score ? el(score, 2) : 0u, score ? el(score, 3) : 0u,
+        blocks ? el(blocks, 0) : 0u, blocks ? el(blocks, 1) : 0u,
+        extra ? el(extra, 0) : 0u, extra ? el(extra, 1) : 0u, extra ? el(extra, 2) : 0u, extra ? el(extra, 3) : 0u,
+    };
+    ggml_opengl_dispatch(dev, pipeline, params, { bm, bk, bs, bb, be, bd }, (uint32_t) ggml_nrows(dst));
+}
+
 static void ggml_opengl_tri(gl_device_ctx & dev, ggml_tensor * src, ggml_tensor * dst) {
     gl_pipeline & pipeline = ggml_opengl_get_pipeline(dev, "tri", glsl_tri, {});
     const gl_binding bs = ggml_opengl_bind_tensor(dev, src);
@@ -2398,6 +2474,12 @@ static void ggml_opengl_gated_delta_net(gl_device_ctx & dev, ggml_tensor * dst) 
     if (g->ne[0] == S_v) {
         defines.push_back("KDA");
     }
+    // exp1623: pending words to run before the new ones; with keep the state after them is the state output
+    const bool replay = dst->src[6] != nullptr;
+    const bool keep   = replay && ggml_get_op_params_i32(dst, 2) != 0;
+    if (replay) {
+        defines.push_back("REPLAY");
+    }
     gl_pipeline & pipeline = ggml_opengl_get_pipeline(dev, "gated_delta_net", glsl_gated_delta_net, defines);
 
     const gl_binding bq = ggml_opengl_bind_tensor(dev, q);
@@ -2422,7 +2504,25 @@ static void ggml_opengl_gated_delta_net(gl_device_ctx & dev, ggml_tensor * dst) 
         n_rows, ggml_opengl_u32_from_f32(1.0f / sqrtf((float) S_v)),
         bd.elem_offset + S_v * H * n_tokens * n_seqs, S_v * S_v * H * n_seqs,   // offset_st, st_slot_stride
     };
-    ggml_opengl_dispatch(dev, pipeline, params, { bq, bk, bv, bg, bb, bs, bd }, n_rows);
+    std::array<gl_binding, 4> brep = {};   // pending k, v, gates + betas, number of words to replay per sequence
+    if (replay) {
+        for (int i = 0; i < 4; i++) {
+            brep[i] = ggml_opengl_bind_tensor(dev, dst->src[6 + i]);
+            params.push_back(brep[i].elem_offset);
+        }
+        for (int i = 6; i < 9; i++) {
+            for (int d = 1; d < 4; d++) {
+                params.push_back((uint32_t) (dst->src[i]->nb[d] / 4));
+            }
+        }
+        params.push_back((uint32_t) ggml_get_op_params_i32(dst, 1));
+        params.push_back(keep ? 1u : 0u);
+    }
+    std::vector<gl_binding> bufs = { bq, bk, bv, bg, bb, bs, bd };
+    if (replay) {
+        bufs.insert(bufs.end(), brep.begin(), brep.end());
+    }
+    ggml_opengl_dispatch(dev, pipeline, params, bufs, n_rows);
 }
 
 // RMS_NORM, and with the op name as define L2_NORM, NORM, SUM_ROWS, MEAN (all one workgroup per row).
@@ -2851,6 +2951,17 @@ static void ggml_opengl_mul_mat_tiled(gl_device_ctx & dev, ggml_tensor * src0, g
     if (dev.tile_m != 64) {
         defines.push_back("TILE_M=" + std::to_string(dev.tile_m));
     }
+    // a short batch keeps the narrow tile: half of a wide one would stay empty
+    const uint32_t tile_n = dst->ne[1] > 32 ? dev.tile_n : 32u;
+    if (tile_n != 32) {
+        defines.push_back("TILE_N=" + std::to_string(tile_n));
+    }
+    if (dev.q5k_stage && src0->type == GGML_TYPE_Q5_K) {
+        defines.push_back("Q5K_STAGE");
+    }
+    if (dev.q3k_stage && src0->type == GGML_TYPE_Q3_K) {
+        defines.push_back("Q3K_STAGE");
+    }
 
     const gl_binding b0 = ggml_opengl_bind_tensor(dev, src0);
     const gl_binding b1 = ggml_opengl_bind_tensor(dev, src1);
@@ -2868,7 +2979,7 @@ static void ggml_opengl_mul_mat_tiled(gl_device_ctx & dev, ggml_tensor * src0, g
     };
     // tile sizes must match TILE_M and TILE_N in mul_mat_tiled.comp
     const uint32_t tiles_m = CEIL_DIV((uint32_t) dst->ne[0], dev.tile_m);
-    const uint32_t tiles_n = CEIL_DIV((uint32_t) dst->ne[1], 32u);
+    const uint32_t tiles_n = CEIL_DIV((uint32_t) dst->ne[1], tile_n);
     const uint32_t batches = (uint32_t) (dst->ne[2] * dst->ne[3]);
     if (dev.tiled_ksplit == 0) {
         gl_pipeline & pipeline = ggml_opengl_get_pipeline(dev, "mul_mat_tiled", glsl_mul_mat_tiled, defines);
@@ -3072,11 +3183,19 @@ static void ggml_opengl_mul_mat_id(gl_device_ctx & dev, ggml_tensor * dst) {
     while (tpr < units && tpr < dev.max_tpr) {
         tpr *= 2;
     }
-    gl_pipeline & pipeline = ggml_opengl_get_pipeline(dev, "mul_mat_vec", glsl_mul_mat_vec,
-                                                      { ggml_opengl_type_define(as->type, "SRC0"), "TPR=" + std::to_string(tpr), "MMID" });
-
+    std::vector<std::string> defines = { ggml_opengl_type_define(as->type, "SRC0"), "TPR=" + std::to_string(tpr), "MMID" };
     const gl_binding b0 = ggml_opengl_bind_tensor(dev, as);
     const gl_binding b1 = ggml_opengl_bind_tensor(dev, src1);
+    // exp1680: every workgroup has one column, so the one-column kernels fit; same conditions as in ggml_opengl_mul_mat.
+    // GGML_OPENGL_MMID_FAST=1/0 forces it on/off; on by default where it was measured (Intel, Moore Threads)
+    static const char * fast_env = ggml_opengl_getenv("MMID_FAST");
+    const bool fast = fast_env ? atoi(fast_env) != 0 : (dev.desc.find("Intel") != std::string::npos || dev.desc.find("Moore Threads") != std::string::npos);
+    if (fast && (as->type == GGML_TYPE_Q4_0 || as->type == GGML_TYPE_Q8_0 || as->type == GGML_TYPE_Q4_K || as->type == GGML_TYPE_Q5_K || as->type == GGML_TYPE_Q6_K) &&
+        src1->type == GGML_TYPE_F32 && as->ne[0] % 32 == 0 && src1->nb[1] % 16 == 0 && src1->nb[2] % 16 == 0 && b1.offset % 16 == 0 && b1.elem_offset % 4 == 0) {
+        defines.push_back("ONE_COL");
+    }
+    gl_pipeline & pipeline = ggml_opengl_get_pipeline(dev, "mul_mat_vec", glsl_mul_mat_vec, defines);
+
     const gl_binding bd = ggml_opengl_bind_tensor(dev, dst);
     const gl_binding bi = ggml_opengl_bind_tensor(dev, ids);
     const size_t     t0 = ggml_type_size(as->type);
@@ -3165,6 +3284,52 @@ static void ggml_opengl_argsort(gl_device_ctx & dev, ggml_tensor * src, ggml_ten
         bs.elem_offset, bd.elem_offset, (uint32_t) (src->nb[1] / 4), (uint32_t) src->ne[0], (uint32_t) dst->ne[0], n_rows,
     };
     ggml_opengl_dispatch(dev, pipeline, params, { bs, bd }, n_rows);
+}
+
+// the weight scale of a product that is already in node (ggml_mul_mat_ext, ggml_mul_mat_id_ext; NVFP4 models): node *= scale.
+// The scale of src1 only matters to kernels that quantize src1 with it; ours do not.
+static void ggml_opengl_product_scale(gl_device_ctx & dev, ggml_tensor * node) {
+    const bool    mmid  = node->op == GGML_OP_MUL_MAT_ID;
+    ggml_tensor * scale = mmid ? node->src[3] : node->src[2];
+
+    if (!scale) {
+        return;
+    }
+    std::vector<std::string> defines;
+    if (mmid) {
+        defines.push_back("MMID");
+    }
+    gl_pipeline & pipeline = ggml_opengl_get_pipeline(dev, "mul_mat_scale", glsl_mul_mat_scale, defines);
+
+    const ggml_tensor * ids = mmid ? node->src[2] : scale;
+    const gl_binding bd  = ggml_opengl_bind_tensor(dev, node);
+    const gl_binding bs  = ggml_opengl_bind_tensor(dev, scale);
+    const gl_binding bi  = ggml_opengl_bind_tensor(dev, ids);
+    const uint32_t      ne  = (uint32_t) ggml_nelements(node);
+
+    uint32_t s_ne[4], s_st[4];
+    for (int d = 0; d < 4; d++) {
+        s_ne[d] = (uint32_t) scale->ne[d];
+        s_st[d] = (uint32_t) (scale->nb[d] / sizeof(float));
+    }
+    if (mmid) {
+        const int64_t n_as   = node->src[0]->ne[2];
+        const bool    per_ch = scale->ne[0] == node->ne[0] && scale->ne[1] == n_as;
+        s_ne[0] = per_ch ? 1 : 0;
+        s_st[1] = per_ch ? s_st[1] : ggml_nelements(scale) == n_as ? s_st[0] : 0;
+    }
+    std::vector<uint32_t> params = {
+        bd.elem_offset, bs.elem_offset, bi.elem_offset,
+        ne, (uint32_t) node->ne[0], (uint32_t) node->ne[1], (uint32_t) node->ne[2],
+        (uint32_t) (node->nb[1] / sizeof(float)), (uint32_t) (node->nb[2] / sizeof(float)), (uint32_t) (node->nb[3] / sizeof(float)),
+        s_ne[0], s_ne[1], s_ne[2], s_ne[3], s_st[0], s_st[1], s_st[2], s_st[3],
+        (uint32_t) (ids->nb[0] / 4), (uint32_t) (ids->nb[1] / 4),
+    };
+    std::vector<gl_binding> bindings = { bd, bs };
+    if (mmid) {
+        bindings.push_back(bi);
+    }
+    ggml_opengl_dispatch(dev, pipeline, params, bindings, CEIL_DIV(ne, (uint32_t) GGML_GL_WG_SIZE));
 }
 
 static void ggml_opengl_encode_node(gl_device_ctx & dev, ggml_tensor * node) {
@@ -3394,9 +3559,14 @@ static void ggml_opengl_encode_node(gl_device_ctx & dev, ggml_tensor * node) {
             return;
         case GGML_OP_MUL_MAT:
             ggml_opengl_mul_mat(dev, node->src[0], node->src[1], node);
+            ggml_opengl_product_scale(dev, node);
             return;
         case GGML_OP_MUL_MAT_ID:
             ggml_opengl_mul_mat_id(dev, node);
+            ggml_opengl_product_scale(dev, node);
+            return;
+        case GGML_OP_TOP_K_MASK:
+            ggml_opengl_top_k_mask(dev, node);
             return;
         case GGML_OP_ARGSORT:
         case GGML_OP_TOP_K:
@@ -3429,15 +3599,118 @@ static void ggml_opengl_read_queries(gl_device_ctx & dev) {
     dev.q_pending.clear();
 }
 
+// exp1632: GGML_OPENGL_MANY_READBACKS=0 = one glGetBufferSubData and one wait per read
+#define GGML_GL_TAIL_SIZE (16u * 1024 * 1024)
+
+// graphs of the same shape at the same place read back the same places; a wrong guess costs one copy, never a wrong value
+static uint64_t ggml_opengl_graph_key(const ggml_cgraph * cgraph) {
+    if (cgraph->n_nodes == 0) {
+        return 0;
+    }
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+    mix((uint64_t) cgraph->n_nodes);
+    for (const ggml_tensor * t : { cgraph->nodes[0], cgraph->nodes[cgraph->n_nodes - 1] }) {
+        mix((uint64_t) (uintptr_t) t->buffer);
+        mix((uint64_t) (uintptr_t) t->data);
+        mix((uint64_t) t->op);
+        for (int i = 0; i < GGML_MAX_DIMS; i++) {
+            mix((uint64_t) t->ne[i]);
+        }
+    }
+    return h ? h : 1;
+}
+
+// before a graph: drop the places nobody read last time, take the list for this graph
+static void ggml_opengl_tail_begin(gl_device_ctx & dev, const ggml_cgraph * cgraph) {
+    dev.tail_valid = false;
+    dev.tail_reads.clear();
+    if (!dev.tail_map) {
+        return;
+    }
+    auto it = dev.graph_reads.find(dev.graph_key);
+    if (it != dev.graph_reads.end()) {
+        auto & v = it->second;
+        v.erase(std::remove_if(v.begin(), v.end(), [](const gl_device_ctx::host_read & r) { return !r.used; }), v.end());
+    }
+    if (dev.graph_reads.size() > 1024) {
+        dev.graph_reads.clear();
+    }
+    dev.graph_key = ggml_opengl_graph_key(cgraph);
+    it = dev.graph_reads.find(dev.graph_key);
+    if (it != dev.graph_reads.end()) {
+        dev.tail_reads = it->second;
+        for (auto & r : it->second) {
+            r.used = false;
+        }
+    }
+}
+
+// behind a graph: the copies and a fence
+static void ggml_opengl_tail_end(gl_device_ctx & dev) {
+    if (dev.tail_reads.empty()) {
+        return;
+    }
+    p_glBindBuffer(E_COPY_WRITE_BUFFER, dev.tail_buf);
+    for (const auto & r : dev.tail_reads) {
+        p_glBindBuffer(E_COPY_READ_BUFFER, r.buf);
+        p_glCopyBufferSubData(E_COPY_READ_BUFFER, E_COPY_WRITE_BUFFER, (ptrdiff_t) r.off, (ptrdiff_t) r.dst, (ptrdiff_t) r.size);
+    }
+    if (dev.tail_fence) {
+        p_glDeleteSync(dev.tail_fence);
+    }
+    dev.tail_fence = p_glFenceSync(E_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    dev.tail_valid = dev.tail_fence != nullptr;
+}
+
+// true when the bytes came from the copies; otherwise the place is remembered for the next graph of this kind
+static bool ggml_opengl_tail_read(gl_device_ctx & dev, GLuint buf, size_t off, size_t size, void * data) {
+    if (dev.graph_key == 0) {
+        return false;
+    }
+    auto & reads = dev.graph_reads[dev.graph_key];
+    size_t end   = 0;
+    for (size_t i = 0; i < reads.size(); i++) {
+        auto & r = reads[i];
+        end      = std::max(end, r.dst + r.size);
+        if (r.buf != buf || off < r.off || off + size > r.off + r.size) {
+            continue;
+        }
+        r.used = true;
+        if (!dev.tail_valid || i >= dev.tail_reads.size()) {
+            return false;
+        }
+        if (dev.tail_fence) {
+            GLenum w;
+            while ((w = p_glClientWaitSync(dev.tail_fence, E_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull)) == E_TIMEOUT_EXPIRED) {
+            }
+            p_glDeleteSync(dev.tail_fence);
+            dev.tail_fence = nullptr;
+            if (w == E_WAIT_FAILED) {
+                dev.tail_valid = false;
+                return false;
+            }
+        }
+        memcpy(data, dev.tail_map + r.dst + (off - r.off), size);
+        dev.n_tail_hit++;
+        return true;
+    }
+    end = (end + 255) & ~(size_t) 255;
+    if (reads.size() < 64 && end + size <= GGML_GL_TAIL_SIZE) {
+        reads.push_back({ buf, off, size, end, true });
+    }
+    return false;
+}
+
 static void ggml_opengl_print_stats(gl_device_ctx & dev) {
     fprintf(stderr, "ggml_opengl stats [%s]: graphs %llu, nodes %llu, dispatches %llu, barriers %llu | graph_compute %.1f ms "
                     "| shader compile %.1f ms (%llu from source, %llu from the disk cache) | set_tensor %llu calls %.1f MB %.1f ms "
-                    "| get_tensor %llu calls %.1f MB %.1f ms | params %s\n",
+                    "| get_tensor %llu calls %.1f MB %.1f ms, %llu of them copied behind their graph | params %s\n",
             dev.name.c_str(), (unsigned long long) dev.n_graphs, (unsigned long long) dev.n_nodes,
             (unsigned long long) dev.n_dispatches, (unsigned long long) dev.n_barriers, dev.t_graph_us / 1000.0,
             dev.t_compile_us / 1000.0, (unsigned long long) dev.n_compiles, (unsigned long long) dev.n_cache_hits,
             (unsigned long long) dev.n_set_tensor, dev.bytes_set / 1e6, dev.t_set_us / 1000.0,
-            (unsigned long long) dev.n_get_tensor, dev.bytes_get / 1e6, dev.t_get_us / 1000.0,
+            (unsigned long long) dev.n_get_tensor, dev.bytes_get / 1e6, dev.t_get_us / 1000.0, (unsigned long long) dev.n_tail_hit,
             dev.ubo_map ? "mapped" : "subdata");
     if (dev.profile) {
         std::vector<std::pair<std::string, gl_device_ctx::prof_entry>> v(dev.prof.begin(), dev.prof.end());
@@ -3515,7 +3788,7 @@ static int ggml_opengl_try_fuse(gl_device_ctx & dev, const ggml_cgraph * cgraph,
         return ggml_opengl_try_fuse_hc_post_gate(dev, cgraph, i);
     }
     ggml_tensor * mm = cgraph->nodes[i];
-    if (mm->op == GGML_OP_MUL_MAT && ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD })) {
+    if (mm->op == GGML_OP_MUL_MAT && !mm->src[2] && !mm->src[3] && ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_ADD })) {
         ggml_tensor * add  = cgraph->nodes[i + 1];
         ggml_tensor * bias = add->src[0] == mm ? add->src[1] : add->src[0];
         if (mm->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 || bias->type != GGML_TYPE_F32 ||
@@ -3586,6 +3859,7 @@ static ggml_status ggml_backend_opengl_graph_compute(ggml_backend_t backend, str
     }
     const double    t0 = ggml_opengl_time_us();
     ggml_opengl_read_queries(dev);
+    ggml_opengl_tail_begin(dev, cgraph);
     if (dev.n_graphs < 4 || cgraph->n_nodes != dev.last_graph_nodes) {
         // a graph of a new shape: find the programs it needs first and build the missing ones together
         dev.collecting = true;
@@ -3601,6 +3875,7 @@ static ggml_status ggml_backend_opengl_graph_compute(ggml_backend_t backend, str
     // later buffer reads, writes and copies see what the kernels wrote
     p_glMemoryBarrier(E_ALL_BARRIER_BITS);
     dev.n_barriers++;
+    ggml_opengl_tail_end(dev);
     glFlush();
     dev.n_graphs++;
     dev.n_nodes += cgraph->n_nodes;
@@ -3645,6 +3920,10 @@ static void ggml_backend_opengl_buffer_free_buffer(ggml_backend_buffer_t buffer)
     auto * ctx = (ggml_backend_opengl_buffer_context *) buffer->context;
     {
         gl_scope scope(*ctx->dev);
+        ctx->dev->graph_reads.clear();   // exp1632: they name the buffer that goes away
+        ctx->dev->tail_reads.clear();
+        ctx->dev->graph_key  = 0;
+        ctx->dev->tail_valid = false;
         p_glDeleteBuffers(1, &ctx->buf);
     }
     delete ctx;
@@ -3660,6 +3939,7 @@ static void ggml_opengl_buffer_memset(ggml_backend_opengl_buffer_context * ctx, 
         return;
     }
     gl_scope scope(*ctx->dev);
+    ctx->dev->tail_valid = false;   // exp1632
     p_glBindBuffer(E_COPY_WRITE_BUFFER, ctx->buf);
     p_glClearBufferSubData(E_COPY_WRITE_BUFFER, E_R8UI, (ptrdiff_t) offset, (ptrdiff_t) size, E_RED_INTEGER,
                            GL_UNSIGNED_BYTE, &value);
@@ -3685,6 +3965,7 @@ static void ggml_backend_opengl_buffer_set_tensor(ggml_backend_buffer_t buffer, 
         fflush(stderr);
     }
     const double t0 = ggml_opengl_time_us();
+    dev.tail_valid = false;   // exp1632
     p_glBindBuffer(E_COPY_WRITE_BUFFER, ctx->buf);
     p_glBufferSubData(E_COPY_WRITE_BUFFER, (ptrdiff_t) (ggml_opengl_tensor_offset(tensor) + offset), (ptrdiff_t) size, data);
     dev.n_set_tensor++;
@@ -3706,8 +3987,10 @@ static void ggml_backend_opengl_buffer_get_tensor(ggml_backend_buffer_t buffer, 
         fflush(stderr);
     }
     const double t0 = ggml_opengl_time_us();
-    p_glBindBuffer(E_COPY_READ_BUFFER, ctx->buf);
-    p_glGetBufferSubData(E_COPY_READ_BUFFER, (ptrdiff_t) (ggml_opengl_tensor_offset(tensor) + offset), (ptrdiff_t) size, data);
+    if (!ggml_opengl_tail_read(dev, ctx->buf, ggml_opengl_tensor_offset(tensor) + offset, size, data)) {   // exp1632
+        p_glBindBuffer(E_COPY_READ_BUFFER, ctx->buf);
+        p_glGetBufferSubData(E_COPY_READ_BUFFER, (ptrdiff_t) (ggml_opengl_tensor_offset(tensor) + offset), (ptrdiff_t) size, data);
+    }
     if (dev.debug) {
         ggml_opengl_check_error("get_tensor");
     }
@@ -3728,6 +4011,7 @@ static bool ggml_backend_opengl_buffer_cpy_tensor(ggml_backend_buffer_t buffer, 
         return false;
     }
     gl_scope scope(*dst_ctx->dev);
+    dst_ctx->dev->tail_valid = false;   // exp1632
     p_glBindBuffer(E_COPY_READ_BUFFER, src_ctx->buf);
     p_glBindBuffer(E_COPY_WRITE_BUFFER, dst_ctx->buf);
     p_glCopyBufferSubData(E_COPY_READ_BUFFER, E_COPY_WRITE_BUFFER, (ptrdiff_t) ggml_opengl_tensor_offset(src),
@@ -3893,6 +4177,16 @@ static bool ggml_backend_opengl_device_supports_buft(ggml_backend_dev_t dev, ggm
     return buft->iface.get_name == ggml_backend_opengl_buffer_type_get_name && buft->device == dev;
 }
 
+// weight scale of a product: full precision, f32 result. GGML_OPENGL_NO_MM_SCALE=1 leaves such products to the CPU
+static bool ggml_opengl_scale_ok(const ggml_tensor * op) {
+    static const bool no_scale = getenv("GGML_OPENGL_NO_MM_SCALE") != nullptr;
+    const ggml_tensor * scale = ggml_get_src_scale(op, 0);
+    if (!scale && !ggml_get_src_scale(op, 1)) {
+        return true;
+    }
+    return !no_scale && op->type == GGML_TYPE_F32 && ggml_nelements(op) <= UINT32_MAX && (!scale || scale->type == GGML_TYPE_F32);
+}
+
 static bool ggml_backend_opengl_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     GGML_UNUSED(dev);
     const ggml_tensor * src0 = op->src[0];
@@ -3987,9 +4281,17 @@ static bool ggml_backend_opengl_device_supports_op(ggml_backend_dev_t dev, const
             return raw_ok(op->type) && src0->type == op->type;
         case GGML_OP_GATED_DELTA_NET:
             {
-                // upstream GDN replay (op param 1 = n_pend, src[6..8] + n_rep, speculative decoding): not implemented
-                if (ggml_get_op_params_i32(op, 1) != 0) {
-                    return false;
+                // replay of pending words (op param 1 = n_pend, src[6..8] + n_rep, speculative decoding): exp1623
+                static const bool no_replay = getenv("GGML_OPENGL_NO_GDN_REPLAY") != nullptr;
+                if (op->src[6]) {
+                    for (int i = 6; i < 9; i++) {
+                        if (no_replay || ((gl_device_ctx *) dev->context)->max_ssbo < 11 || op->src[i]->type != GGML_TYPE_F32 || op->src[i]->nb[0] != sizeof(float)) {
+                            return false;
+                        }
+                    }
+                    if (op->src[9]->type != GGML_TYPE_I32) {
+                        return false;
+                    }
                 }
                 // f32 everywhere, rows of S_v (<= 512, one workgroup) elements, q/k head size equal to S_v
                 const ggml_tensor * v = op->src[2];
@@ -4363,7 +4665,7 @@ static bool ggml_backend_opengl_device_supports_op(ggml_backend_dev_t dev, const
                     return op->type == GGML_TYPE_F32;
                 case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1:
                 case GGML_TYPE_Q8_0: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
-                case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_TQ2_0: case GGML_TYPE_TQ1_0:
+                case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_TQ2_0: case GGML_TYPE_TQ1_0: case GGML_TYPE_PTQ1_0:
                 case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS: case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ2_S:
                 case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ1_S:
                 case GGML_TYPE_IQ1_M: case GGML_TYPE_MXFP4: case GGML_TYPE_Q1_0: case GGML_TYPE_Q2_0:
@@ -4378,9 +4680,8 @@ static bool ggml_backend_opengl_device_supports_op(ggml_backend_dev_t dev, const
                     return false;
             }
         case GGML_OP_MUL_MAT:
-            // weight / activation scales (ggml_mul_mat_ext, upstream a38695013: src[2] / src[3]; NVFP4 and F8_E4M3 always
-            // have one) are not implemented
-            if (op->src[2] != nullptr || op->src[3] != nullptr) {
+            // weight / activation scales (ggml_mul_mat_ext: src[2] / src[3]; NVFP4 and F8_E4M3 always have one): exp1635
+            if (!ggml_opengl_scale_ok(op)) {
                 return false;
             }
             // contiguous rows. Float weights (f32 / f16 / bf16): any k, f32 or f16 columns. Q4_0 / Q4_1 / Q5_0 / Q5_1 /
@@ -4392,7 +4693,7 @@ static bool ggml_backend_opengl_device_supports_op(ggml_backend_dev_t dev, const
                 src0->type == GGML_TYPE_IQ4_XS || src0->type == GGML_TYPE_IQ3_S || src0->type == GGML_TYPE_IQ2_S ||
                 src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS || src0->type == GGML_TYPE_IQ3_XXS ||
                 src0->type == GGML_TYPE_IQ1_S || src0->type == GGML_TYPE_IQ1_M || src0->type == GGML_TYPE_MXFP4 ||
-                src0->type == GGML_TYPE_TQ2_0 || src0->type == GGML_TYPE_TQ1_0 || src0->type == GGML_TYPE_Q1_0 ||
+                src0->type == GGML_TYPE_TQ2_0 || src0->type == GGML_TYPE_TQ1_0 || src0->type == GGML_TYPE_PTQ1_0 || src0->type == GGML_TYPE_Q1_0 ||
                 src0->type == GGML_TYPE_Q2_0 || src0->type == GGML_TYPE_NVFP4) {
                 return src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
                        src0->nb[0] == ggml_type_size(src0->type) && src1->nb[0] == ggml_type_size(src1->type) &&
@@ -4402,8 +4703,7 @@ static bool ggml_backend_opengl_device_supports_op(ggml_backend_dev_t dev, const
                    (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16) && op->type == GGML_TYPE_F32 &&
                    src0->nb[0] == ggml_type_size(src0->type) && src1->nb[0] == ggml_type_size(src1->type);
         case GGML_OP_MUL_MAT_ID:
-            // weight / activation scales (ggml_mul_mat_id_ext: src[3] / src[4]) are not implemented
-            if (op->src[3] != nullptr || op->src[4] != nullptr) {
+            if (!ggml_opengl_scale_ok(op)) {
                 return false;
             }
             // same weight types as MUL_MAT, f32 columns, i32 ids
@@ -4416,7 +4716,7 @@ static bool ggml_backend_opengl_device_supports_op(ggml_backend_dev_t dev, const
                 case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
                 case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS: case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ2_S:
                 case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ1_S:
-                case GGML_TYPE_IQ1_M: case GGML_TYPE_MXFP4: case GGML_TYPE_TQ2_0: case GGML_TYPE_TQ1_0: case GGML_TYPE_Q1_0:
+                case GGML_TYPE_IQ1_M: case GGML_TYPE_MXFP4: case GGML_TYPE_TQ2_0: case GGML_TYPE_TQ1_0: case GGML_TYPE_PTQ1_0: case GGML_TYPE_Q1_0:
                 case GGML_TYPE_Q2_0: case GGML_TYPE_NVFP4:
                     return src0->ne[0] % ggml_blck_size(src0->type) == 0;
                 case GGML_TYPE_F32: case GGML_TYPE_F16: case GGML_TYPE_BF16:
@@ -4424,6 +4724,19 @@ static bool ggml_backend_opengl_device_supports_op(ggml_backend_dev_t dev, const
                 default:
                     return false;
             }
+        case GGML_OP_TOP_K_MASK: {
+            // exp1385: dst is a fresh f16/f32 tensor like the mask; the f16 cells are written through 32-bit atomics (any n_kv)
+            const ggml_tensor * tk = op->src[1];
+            const ggml_tensor * sc = op->src[2];
+            const ggml_tensor * bl = op->src[3];
+            const ggml_tensor * ex = op->src[4];
+            return (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) && src0->type == op->type &&
+                   src0->nb[0] == ggml_type_size(src0->type) && op->nb[0] == ggml_type_size(op->type) &&
+                   tk->type == GGML_TYPE_I32 && (!sc || sc->type == GGML_TYPE_F32) && (!bl || bl->type == GGML_TYPE_I32) &&
+                   (!ex || ex->type == GGML_TYPE_I32) && ggml_nelements(op) <= UINT32_MAX && ggml_nbytes(op) <= UINT32_MAX &&
+                   ggml_nbytes(src0) <= UINT32_MAX && ggml_nbytes(tk) <= UINT32_MAX && (!sc || ggml_nbytes(sc) <= UINT32_MAX) &&
+                   (!bl || ggml_nbytes(bl) <= UINT32_MAX) && (!ex || ggml_nbytes(ex) <= UINT32_MAX);
+        }
         case GGML_OP_ARGSORT:
         case GGML_OP_TOP_K:
             // f32 rows, i32 indices, contiguous; rows over 1024 use the bitonic network (TOP_K needs a scratch of
@@ -4684,6 +4997,10 @@ static bool ggml_opengl_init_device(gl_device_ctx & dev, ggml_backend_dev_t ggml
         dev.tiled_ksplit = 4;
         dev.mv_split     = true;
     }
+    // Intel Iris Xe: 4 threads per row instead of up to 256 write 49 to 55 % faster, 8 and 2 are slower than 4 (exp1674)
+    if (dev.desc.find("Intel") != std::string::npos) {
+        dev.max_tpr = 4;
+    }
     if (const char * env = ggml_opengl_getenv("MV_SPLIT")) {
         dev.mv_split = atoi(env) != 0;
     }
@@ -4692,6 +5009,15 @@ static bool ggml_opengl_init_device(gl_device_ctx & dev, ggml_backend_dev_t ggml
     }
     if (const char * env = ggml_opengl_getenv("TILE_M")) {
         dev.tile_m = atoi(env) == 128 ? 128u : 64u;
+    }
+    if (const char * env = ggml_opengl_getenv("TILE_N")) {
+        dev.tile_n = atoi(env) == 64 ? 64u : 32u;
+    }
+    if (const char * env = ggml_opengl_getenv("Q5K_STAGE")) {
+        dev.q5k_stage = atoi(env) != 0;
+    }
+    if (const char * env = ggml_opengl_getenv("Q3K_STAGE")) {
+        dev.q3k_stage = atoi(env) != 0;
     }
 
     std::map<std::string, bool> exts;
@@ -4726,6 +5052,9 @@ static bool ggml_opengl_init_device(gl_device_ctx & dev, ggml_backend_dev_t ggml
     // one SSBO binding cannot be larger than MAX_SHADER_STORAGE_BLOCK_SIZE, so neither can one buffer
     long long max_block = 0;
     p_glGetInteger64v(E_MAX_SHADER_STORAGE_BLOCK_SIZE, &max_block);
+    GLint max_bind = 0;
+    glGetIntegerv(E_MAX_COMPUTE_SHADER_STORAGE_BLOCKS, &max_bind);
+    dev.max_ssbo = std::max<int32_t>(8, max_bind);
     GLint ssbo_align = 0, ubo_align = 0;
     glGetIntegerv(E_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT, &ssbo_align);
     glGetIntegerv(E_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &ubo_align);
@@ -4793,6 +5122,19 @@ static bool ggml_opengl_init_device(gl_device_ctx & dev, ggml_backend_dev_t ggml
         dev.max_tpr = 1;
         while (dev.max_tpr * 2 <= (uint32_t) std::max(1, std::min(v, GGML_GL_WG_SIZE))) {
             dev.max_tpr *= 2;
+        }
+    }
+
+    const char * many = ggml_opengl_getenv("MANY_READBACKS");
+    if (p_glBufferStorage && p_glMapBufferRange && p_glFenceSync && p_glClientWaitSync && p_glDeleteSync && !(many && atoi(many) == 0)) {
+        const GLbitfield flags = E_MAP_READ_BIT | E_MAP_PERSISTENT_BIT | E_MAP_COHERENT_BIT;
+        p_glGenBuffers(1, &dev.tail_buf);
+        p_glBindBuffer(E_COPY_WRITE_BUFFER, dev.tail_buf);
+        p_glBufferStorage(E_COPY_WRITE_BUFFER, GGML_GL_TAIL_SIZE, nullptr, flags | E_CLIENT_STORAGE_BIT);
+        if (glGetError() == GL_NO_ERROR) {
+            dev.tail_map = (uint8_t *) p_glMapBufferRange(E_COPY_WRITE_BUFFER, 0, GGML_GL_TAIL_SIZE, flags);
+        }
+        while (glGetError() != GL_NO_ERROR) {
         }
     }
 
